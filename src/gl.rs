@@ -126,6 +126,7 @@ pub enum StoreError {
     ForeignRecordProtected(RecordKey),
     VerifyMismatch { slot: usize },
     MissingRoots { has_bank0: bool, has_bank1: bool },
+    DirtyDiskState { corrupt: usize, duplicates: usize },
     Io(io::Error),
 }
 
@@ -163,6 +164,10 @@ impl std::fmt::Display for StoreError {
                 f,
                 "missing required root record(s): bank0={} bank1={}",
                 has_bank0, has_bank1
+            ),
+            StoreError::DirtyDiskState { corrupt, duplicates } => write!(
+                f,
+                "refusing mutation: live .gl scan found {corrupt} corrupt and {duplicates} duplicate slot(s)"
             ),
             StoreError::Io(e) => write!(f, "gigalocker I/O error: {}", e),
         }
@@ -302,98 +307,101 @@ pub struct BootRepairReport {
     pub max_generation: u64,
 }
 
-pub struct GlStore<B: BlockBackend> {
-    backend: B,
-    read_only: bool,
-    protect_foreign_leaves: bool,
+/// Transient view of all 170 `.gl` slots freshly scanned from disk.
+struct GlSnapshot {
     records: BTreeMap<RecordKey, RecordEntry>,
+    /// True for any non-empty slot (valid, corrupt, or duplicate) so allocator only picks
+    /// genuinely all-zero slots on disk.
     occupied_slots: [bool; GL_NUM_SLOTS],
-    foreign_leaves: BTreeSet<RecordKey>,
     max_generation: u64,
+    corrupt_slots: Vec<usize>,
+    duplicate_slots: Vec<usize>,
 }
 
-impl<B: BlockBackend> GlStore<B> {
-    /// Open the `.gl` store, scan all 170 slots, and perform pre-handshake boot repair.
-    ///
-    /// In `read_only` mode, corrupt/duplicate slots are logged and ignored in memory
-    /// without issuing any disk writes.
-    pub fn open_and_repair(
-        mut backend: B,
-        read_only: bool,
-        protect_foreign_leaves: bool,
-        require_both_roots: bool,
-    ) -> Result<(Self, BootRepairReport), StoreError> {
-        let mut report = BootRepairReport::default();
-        let mut records: BTreeMap<RecordKey, RecordEntry> = BTreeMap::new();
-        let mut occupied = [false; GL_NUM_SLOTS];
-        let mut max_gen = 0u64;
-        let mut slot_buf = vec![0u8; GL_SLOT_SIZE];
+impl GlSnapshot {
+    /// Allocate a free slot from this fresh disk snapshot respecting the reserved
+    /// spare-slot invariant (spec §2.2):
+    /// - Updating an existing key: pick the first free slot (always != old_slot).
+    /// - Creating a brand-new key: require >= 2 free slots and skip the first free slot.
+    fn allocate_slot(&self, is_new_key: bool) -> Result<usize, StoreError> {
+        let mut free_iter = self
+            .occupied_slots
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &occ)| if !occ { Some(i) } else { None });
 
-        for idx in 0..GL_NUM_SLOTS {
-            let off = (idx * GL_SLOT_SIZE) as u64;
-            backend.read_exact_at(off, &mut slot_buf)?;
+        let first = free_iter.next().ok_or(StoreError::NoFreeSlot)?;
+        if is_new_key {
+            let second = free_iter.next().ok_or(StoreError::NoFreeSlot)?;
+            Ok(second)
+        } else {
+            Ok(first)
+        }
+    }
+}
 
-            let flag = slot_buf[0];
-            let kind = slot_buf[1];
-            let mut uuid = [0u8; 16];
-            uuid.copy_from_slice(&slot_buf[2..18]);
-            let length = u32::from_le_bytes(slot_buf[18..22].try_into().unwrap()) as usize;
-            let stored_crc = u32::from_le_bytes(slot_buf[22..26].try_into().unwrap());
-            let generation = u64::from_le_bytes(slot_buf[26..34].try_into().unwrap());
+/// Read and validate all 170 slots fresh from `backend` (strictly read-only).
+fn scan_disk<B: BlockBackend>(backend: &B) -> Result<GlSnapshot, StoreError> {
+    let mut records: BTreeMap<RecordKey, RecordEntry> = BTreeMap::new();
+    let mut occupied = [false; GL_NUM_SLOTS];
+    let mut max_gen = 0u64;
+    let mut corrupt_slots = Vec::new();
+    let mut duplicate_slots = Vec::new();
+    let mut slot_buf = vec![0u8; GL_SLOT_SIZE];
 
-            // Completely empty header?
-            if flag == 0 && kind == 0 && uuid == ZERO_UUID && length == 0 && stored_crc == 0 && generation == 0 {
-                continue;
-            }
+    for idx in 0..GL_NUM_SLOTS {
+        let off = (idx * GL_SLOT_SIZE) as u64;
+        backend.read_exact_at(off, &mut slot_buf)?;
 
-            // Validate header + payload CRC-32/ISO-HDLC per spec §2.2.
-            let valid_kind = (KIND_BANK0_ROOT..=KIND_BANK1_LEAF).contains(&kind);
-            let valid_uuid = match kind {
-                KIND_BANK0_ROOT | KIND_BANK1_ROOT => uuid == ZERO_UUID,
-                KIND_BANK0_LEAF | KIND_BANK1_LEAF => uuid != ZERO_UUID,
-                _ => false,
-            };
-            let valid_len = length >= 1 && length <= GL_MAX_PAYLOAD;
-            let crc_ok = valid_len
-                && crc32_iso_hdlc(&slot_buf[GL_HEADER_SIZE..GL_HEADER_SIZE + length]) == stored_crc;
+        let flag = slot_buf[0];
+        let kind = slot_buf[1];
+        let mut uuid = [0u8; 16];
+        uuid.copy_from_slice(&slot_buf[2..18]);
+        let length = u32::from_le_bytes(slot_buf[18..22].try_into().unwrap()) as usize;
+        let stored_crc = u32::from_le_bytes(slot_buf[22..26].try_into().unwrap());
+        let generation = u64::from_le_bytes(slot_buf[26..34].try_into().unwrap());
 
-            if flag != 0 || !valid_kind || !valid_uuid || !valid_len || !crc_ok {
-                report.wiped_corrupt.push(idx);
-                if !read_only {
-                    let zeros = [0u8; GL_ERASE_BLOCK_SIZE];
-                    backend.write_all_and_flush(off, &zeros)?;
-                }
-                continue;
-            }
+        // Completely empty header?
+        if flag == 0
+            && kind == 0
+            && uuid == ZERO_UUID
+            && length == 0
+            && stored_crc == 0
+            && generation == 0
+        {
+            continue;
+        }
 
-            let key = RecordKey { kind, uuid };
-            let payload = slot_buf[GL_HEADER_SIZE..GL_HEADER_SIZE + length].to_vec();
-            max_gen = max_gen.max(generation);
+        // Any non-empty slot is marked occupied so we never blindly overwrite an unrepaired slot.
+        occupied[idx] = true;
 
-            if let Some(existing) = records.get(&key) {
-                // Keep higher generation; tie-break by later physical slot index (spec §2.2).
-                let new_wins = generation > existing.generation
-                    || (generation == existing.generation && idx > existing.slot);
-                let loser_slot = if new_wins { existing.slot } else { idx };
-                report.wiped_duplicates.push(loser_slot);
-                if !read_only {
-                    let zeros = [0u8; GL_ERASE_BLOCK_SIZE];
-                    backend.write_all_and_flush((loser_slot * GL_SLOT_SIZE) as u64, &zeros)?;
-                }
-                if new_wins {
-                    occupied[existing.slot] = false;
-                    occupied[idx] = true;
-                    records.insert(
-                        key,
-                        RecordEntry {
-                            slot: idx,
-                            generation,
-                            payload,
-                        },
-                    );
-                }
-            } else {
-                occupied[idx] = true;
+        // Validate header + payload CRC-32/ISO-HDLC per spec §2.2.
+        let valid_kind = (KIND_BANK0_ROOT..=KIND_BANK1_LEAF).contains(&kind);
+        let valid_uuid = match kind {
+            KIND_BANK0_ROOT | KIND_BANK1_ROOT => uuid == ZERO_UUID,
+            KIND_BANK0_LEAF | KIND_BANK1_LEAF => uuid != ZERO_UUID,
+            _ => false,
+        };
+        let valid_len = length >= 1 && length <= GL_MAX_PAYLOAD;
+        let crc_ok = valid_len
+            && crc32_iso_hdlc(&slot_buf[GL_HEADER_SIZE..GL_HEADER_SIZE + length]) == stored_crc;
+
+        if flag != 0 || !valid_kind || !valid_uuid || !valid_len || !crc_ok {
+            corrupt_slots.push(idx);
+            continue;
+        }
+
+        let key = RecordKey { kind, uuid };
+        let payload = slot_buf[GL_HEADER_SIZE..GL_HEADER_SIZE + length].to_vec();
+        max_gen = max_gen.max(generation);
+
+        if let Some(existing) = records.get(&key) {
+            // Keep higher generation; tie-break by later physical slot index (spec §2.2).
+            let new_wins = generation > existing.generation
+                || (generation == existing.generation && idx > existing.slot);
+            let loser_slot = if new_wins { existing.slot } else { idx };
+            duplicate_slots.push(loser_slot);
+            if new_wins {
                 records.insert(
                     key,
                     RecordEntry {
@@ -403,13 +411,61 @@ impl<B: BlockBackend> GlStore<B> {
                     },
                 );
             }
+        } else {
+            records.insert(
+                key,
+                RecordEntry {
+                    slot: idx,
+                    generation,
+                    payload,
+                },
+            );
+        }
+    }
+
+    Ok(GlSnapshot {
+        records,
+        occupied_slots: occupied,
+        max_generation: max_gen,
+        corrupt_slots,
+        duplicate_slots,
+    })
+}
+
+/// Stateless Gigalocker store: holds NO cached records, slot bitmaps, or generation counters.
+/// Every read, write, delete, and preflight scans all 170 slots fresh from NVMe (`O_DIRECT`).
+pub struct GlStore<B: BlockBackend> {
+    backend: B,
+    read_only: bool,
+    protect_foreign_leaves: bool,
+    /// Immutable boot-time snapshot of pre-existing `kind=3/4` leaf keys owned by other OSes.
+    foreign_leaves: BTreeSet<RecordKey>,
+}
+
+impl<B: BlockBackend> GlStore<B> {
+    /// Open the `.gl` store, scan all 170 slots, and perform pre-handshake boot repair.
+    ///
+    /// In `read_only` mode, corrupt/duplicate slots are reported without issuing disk writes.
+    pub fn open_and_repair(
+        mut backend: B,
+        read_only: bool,
+        protect_foreign_leaves: bool,
+        require_both_roots: bool,
+    ) -> Result<(Self, BootRepairReport), StoreError> {
+        let snap = scan_disk(&backend)?;
+
+        if !read_only {
+            let zeros = [0u8; GL_ERASE_BLOCK_SIZE];
+            for &slot in snap.corrupt_slots.iter().chain(snap.duplicate_slots.iter()) {
+                backend.write_all_and_flush((slot * GL_SLOT_SIZE) as u64, &zeros)?;
+            }
         }
 
-        let has_bank0 = records.contains_key(&RecordKey {
+        let has_bank0 = snap.records.contains_key(&RecordKey {
             kind: KIND_BANK0_ROOT,
             uuid: ZERO_UUID,
         });
-        let has_bank1 = records.contains_key(&RecordKey {
+        let has_bank1 = snap.records.contains_key(&RecordKey {
             kind: KIND_BANK1_ROOT,
             uuid: ZERO_UUID,
         });
@@ -420,25 +476,26 @@ impl<B: BlockBackend> GlStore<B> {
             });
         }
 
-        // Snapshot pre-existing kind=3/4 leaf keys so dual-boot protection can guard foreign OS records.
-        let foreign_leaves: BTreeSet<RecordKey> = records
+        let foreign_leaves: BTreeSet<RecordKey> = snap
+            .records
             .keys()
             .copied()
             .filter(|k| k.kind == KIND_BANK0_LEAF || k.kind == KIND_BANK1_LEAF)
             .collect();
 
-        report.valid_slots = records.len();
-        report.max_generation = max_gen;
+        let report = BootRepairReport {
+            valid_slots: snap.records.len(),
+            wiped_corrupt: snap.corrupt_slots,
+            wiped_duplicates: snap.duplicate_slots,
+            max_generation: snap.max_generation,
+        };
 
         Ok((
             Self {
                 backend,
                 read_only,
                 protect_foreign_leaves,
-                records,
-                occupied_slots: occupied,
                 foreign_leaves,
-                max_generation: max_gen,
             },
             report,
         ))
@@ -448,35 +505,41 @@ impl<B: BlockBackend> GlStore<B> {
         self.read_only
     }
 
+    #[cfg(test)]
     pub fn max_generation(&self) -> u64 {
-        self.max_generation
+        scan_disk(&self.backend).unwrap().max_generation
     }
 
+    #[cfg(test)]
     pub fn record_count(&self) -> usize {
-        self.records.len()
+        scan_disk(&self.backend).unwrap().records.len()
     }
 
-    pub fn get(&self, key: RecordKey) -> Option<&[u8]> {
-        self.records.get(&key).map(|e| e.payload.as_slice())
+    /// Read a record fresh from NVMe (stateless; zero cached state).
+    pub fn get(&self, key: RecordKey) -> Result<Option<Vec<u8>>, StoreError> {
+        let mut snap = scan_disk(&self.backend)?;
+        Ok(snap.records.remove(&key).map(|e| e.payload))
     }
 
-    pub fn get_entry(&self, key: RecordKey) -> Option<&RecordEntry> {
-        self.records.get(&key)
+    #[cfg(test)]
+    pub fn get_entry(&self, key: RecordKey) -> Option<RecordEntry> {
+        scan_disk(&self.backend).unwrap().records.remove(&key)
     }
 
     /// Startup dry-run preflight (zero disk writes):
-    /// - Confirms both Bank 0 and Bank 1 roots are loaded with valid payloads.
+    /// - Scans all 170 slots fresh from disk.
+    /// - Confirms both Bank 0 and Bank 1 roots are present with valid payloads.
     /// - Identifies the next free slot for an existing-key CoW update and for a
     ///   new-leaf append (enforcing the >= 2 free-slot reserved-spare invariant).
     /// - Verifies generation counter headroom (`max_generation + 1`).
-    /// - Exercises a read of both target slots through the backend (`O_DIRECT`
-    ///   extent & sector reachability check).
+    /// - Exercises an `O_DIRECT` read of both prospective target slots.
     pub fn preflight_dry_run(&self) -> Result<PreflightReport, StoreError> {
-        let bank0 = self.records.get(&RecordKey {
+        let snap = scan_disk(&self.backend)?;
+        let bank0 = snap.records.get(&RecordKey {
             kind: KIND_BANK0_ROOT,
             uuid: ZERO_UUID,
         });
-        let bank1 = self.records.get(&RecordKey {
+        let bank1 = snap.records.get(&RecordKey {
             kind: KIND_BANK1_ROOT,
             uuid: ZERO_UUID,
         });
@@ -494,14 +557,14 @@ impl<B: BlockBackend> GlStore<B> {
             return Err(StoreError::PayloadTooLarge);
         }
 
-        let free_slots = self.occupied_slots.iter().filter(|&&occ| !occ).count();
-        let next_update_slot = self.allocate_slot(false)?;
-        let next_append_slot = self.allocate_slot(true)?;
+        let free_slots = snap.occupied_slots.iter().filter(|&&occ| !occ).count();
+        let next_update_slot = snap.allocate_slot(false)?;
+        let next_append_slot = snap.allocate_slot(true)?;
         if next_update_slot == b0.slot
             || next_update_slot == b1.slot
             || next_append_slot == next_update_slot
-            || self.occupied_slots[next_update_slot]
-            || self.occupied_slots[next_append_slot]
+            || snap.occupied_slots[next_update_slot]
+            || snap.occupied_slots[next_append_slot]
         {
             return Err(StoreError::Io(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -509,7 +572,7 @@ impl<B: BlockBackend> GlStore<B> {
             )));
         }
 
-        let next_generation = self.max_generation.checked_add(1).ok_or_else(|| {
+        let next_generation = snap.max_generation.checked_add(1).ok_or_else(|| {
             io::Error::new(io::ErrorKind::Other, "generation counter overflow")
         })?;
 
@@ -530,27 +593,8 @@ impl<B: BlockBackend> GlStore<B> {
         })
     }
 
-    /// Allocate a free slot respecting the reserved spare-slot invariant (spec §2.2):
-    /// - Updating an existing key: pick the first free slot (always != old_slot since old is occupied).
-    /// - Creating a brand-new key: require >= 2 free slots and skip the first free slot so at least
-    ///   one spare slot always remains available for root CoW updates.
-    fn allocate_slot(&self, is_new_key: bool) -> Result<usize, StoreError> {
-        let mut free_iter = self
-            .occupied_slots
-            .iter()
-            .enumerate()
-            .filter_map(|(i, &occ)| if !occ { Some(i) } else { None });
-
-        let first = free_iter.next().ok_or(StoreError::NoFreeSlot)?;
-        if is_new_key {
-            let second = free_iter.next().ok_or(StoreError::NoFreeSlot)?;
-            Ok(second)
-        } else {
-            Ok(first)
-        }
-    }
-
     /// Durably persist `payload` for `key` using full Copy-on-Write slot ordering.
+    /// Re-scans all 170 slots fresh from disk on every call (completely stateless).
     /// Returns `(new_slot, old_slot, new_generation)`.
     pub fn put(
         &mut self,
@@ -564,9 +608,21 @@ impl<B: BlockBackend> GlStore<B> {
             return Err(StoreError::ForeignRecordProtected(key));
         }
 
-        let old_slot = self.records.get(&key).map(|e| e.slot);
-        let new_slot = self.allocate_slot(old_slot.is_none())?;
-        let new_gen = self.max_generation.checked_add(1).ok_or_else(|| {
+        // Fresh stateless scan of all 170 slots directly from NVMe.
+        let snap = scan_disk(&self.backend)?;
+        if !self.read_only
+            && (!snap.corrupt_slots.is_empty() || !snap.duplicate_slots.is_empty())
+        {
+            self.read_only = true;
+            return Err(StoreError::DirtyDiskState {
+                corrupt: snap.corrupt_slots.len(),
+                duplicates: snap.duplicate_slots.len(),
+            });
+        }
+
+        let old_slot = snap.records.get(&key).map(|e| e.slot);
+        let new_slot = snap.allocate_slot(old_slot.is_none())?;
+        let new_gen = snap.max_generation.checked_add(1).ok_or_else(|| {
             io::Error::new(io::ErrorKind::Other, "generation counter overflow")
         })?;
         let crc32 = crc32_iso_hdlc(payload);
@@ -631,38 +687,33 @@ impl<B: BlockBackend> GlStore<B> {
                 .write_all_and_flush((old * GL_SLOT_SIZE) as u64, &zeros)
             {
                 // new_slot is already durable & verified on disk (gen = new_gen).
-                // Reserve it in memory so it can never be overwritten this boot, and
-                // latch fail-closed; next boot's repair keeps new_slot and wipes old_slot.
-                self.occupied_slots[new_slot] = true;
-                self.max_generation = new_gen;
+                // Latch fail-closed; next boot's repair keeps new_slot and wipes old_slot.
                 self.read_only = true;
                 return Err(StoreError::Io(err));
             }
-            self.occupied_slots[old] = false;
         }
-
-        self.occupied_slots[new_slot] = true;
-        self.max_generation = new_gen;
-        self.records.insert(
-            key,
-            RecordEntry {
-                slot: new_slot,
-                generation: new_gen,
-                payload: payload.to_vec(),
-            },
-        );
 
         Ok((new_slot, old_slot, new_gen))
     }
 
-    /// Durably erase `key` if present. Deleting an absent key is a zero-write no-op
-    /// that succeeds cleanly even in `--read-only` mode (spec §1.3).
+    /// Durably erase `key` if present, scanning fresh from disk (completely stateless).
+    /// Deleting an absent key is a zero-write no-op even in read-only mode (spec §1.3).
     pub fn delete(&mut self, key: RecordKey) -> Result<Option<usize>, StoreError> {
-        let Some(existing) = self.records.get(&key) else {
+        let snap = scan_disk(&self.backend)?;
+        let Some(existing) = snap.records.get(&key) else {
             return Ok(None);
         };
         if self.protect_foreign_leaves && self.foreign_leaves.contains(&key) {
             return Err(StoreError::ForeignRecordProtected(key));
+        }
+        if !self.read_only
+            && (!snap.corrupt_slots.is_empty() || !snap.duplicate_slots.is_empty())
+        {
+            self.read_only = true;
+            return Err(StoreError::DirtyDiskState {
+                corrupt: snap.corrupt_slots.len(),
+                duplicates: snap.duplicate_slots.len(),
+            });
         }
 
         let slot = existing.slot;
@@ -677,10 +728,10 @@ impl<B: BlockBackend> GlStore<B> {
         }
 
         let zeros = [0u8; GL_ERASE_BLOCK_SIZE];
-        self.backend.write_all_and_flush(off, &zeros)?;
-
-        self.occupied_slots[slot] = false;
-        self.records.remove(&key);
+        if let Err(err) = self.backend.write_all_and_flush(off, &zeros) {
+            self.read_only = true;
+            return Err(StoreError::Io(err));
+        }
         Ok(Some(slot))
     }
 

@@ -256,10 +256,13 @@ fn test_power_cut_torn_new_slot_preserves_old_version() {
         Some(10)
     );
     assert_eq!(
-        reopened.get(RecordKey {
-            kind: KIND_BANK0_ROOT,
-            uuid: ZERO_UUID
-        }),
+        reopened
+            .get(RecordKey {
+                kind: KIND_BANK0_ROOT,
+                uuid: ZERO_UUID
+            })
+            .unwrap()
+            .as_deref(),
         Some(&b"bank0-root-v10"[..])
     );
 }
@@ -289,10 +292,13 @@ fn test_power_cut_before_old_slot_erase_recovers_higher_gen() {
     let (reopened, repair) = GlStore::open_and_repair(disk, false, true, true).unwrap();
     assert_eq!(repair.wiped_duplicates, vec![1]); // old slot 1 wiped
     assert_eq!(
-        reopened.get(RecordKey {
-            kind: KIND_BANK0_ROOT,
-            uuid: ZERO_UUID
-        }),
+        reopened
+            .get(RecordKey {
+                kind: KIND_BANK0_ROOT,
+                uuid: ZERO_UUID
+            })
+            .unwrap()
+            .as_deref(),
         Some(&b"bank0-root-v12-complete"[..])
     );
     assert_eq!(reopened.max_generation(), 12);
@@ -332,10 +338,13 @@ fn test_reserved_spare_slot_protects_root_updates_at_capacity() {
     );
     assert_eq!(r.unwrap().msg.op_or_status, STATUS_OK);
     assert_eq!(
-        disp.store.get(RecordKey {
-            kind: KIND_BANK0_ROOT,
-            uuid: ZERO_UUID
-        }),
+        disp.store
+            .get(RecordKey {
+                kind: KIND_BANK0_ROOT,
+                uuid: ZERO_UUID
+            })
+            .unwrap()
+            .as_deref(),
         Some(&updated_root[..])
     );
 }
@@ -403,12 +412,14 @@ fn test_real_rid1_gigalocker_copy_if_present() {
             kind: KIND_BANK0_ROOT,
             uuid: ZERO_UUID,
         })
+        .unwrap()
         .unwrap();
     let b1 = store
         .get(RecordKey {
             kind: KIND_BANK1_ROOT,
             uuid: ZERO_UUID,
         })
+        .unwrap()
         .unwrap();
     assert_eq!(b0.len(), 1350);
     assert_eq!(b1.len(), 851);
@@ -568,10 +579,13 @@ fn test_verify_mismatch_rolls_back_and_latches_fail_closed() {
     assert!(repair.wiped_corrupt.is_empty());
     assert!(repair.wiped_duplicates.is_empty());
     assert_eq!(
-        reopened.get(RecordKey {
-            kind: KIND_BANK0_ROOT,
-            uuid: ZERO_UUID
-        }),
+        reopened
+            .get(RecordKey {
+                kind: KIND_BANK0_ROOT,
+                uuid: ZERO_UUID
+            })
+            .unwrap()
+            .as_deref(),
         Some(&b"bank0-root-v10"[..])
     );
     assert_eq!(reopened.max_generation(), 11);
