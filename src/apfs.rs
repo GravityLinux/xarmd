@@ -8,11 +8,12 @@
 //! `*.gl` file, contiguous logical coverage).
 
 use std::collections::BTreeMap;
-use std::fs::File;
+use std::fs::{self, File};
 use std::io;
 use std::os::unix::fs::FileExt;
+use std::path::{Path, PathBuf};
 
-use crate::crc::apfs_fletcher64;
+use crate::crc::{apfs_fletcher64, crc32_iso_hdlc};
 
 const SECTOR_SIZE: u64 = 4096;
 const APFS_BLOCK_SIZE: usize = 4096;
@@ -102,25 +103,39 @@ fn verify_apfs_block(buf: &[u8; APFS_BLOCK_SIZE], ctx: &str) -> io::Result<()> {
     Ok(())
 }
 
-/// Detect whether `file` begins with an APFS NXSB directly (a partition like
-/// `/dev/nvme0n1p1`) or a GPT disk (like `/dev/nvme0n1`) containing Apple_APFS_ISC.
-fn find_isc_partition_offset(file: &File) -> io::Result<u64> {
-    let blk0 = read_block(file, 0, 0)?;
-    if &blk0[32..36] == NX_MAGIC && le64(&blk0, 0) == apfs_fletcher64(&blk0) {
-        return Ok(0);
-    }
-
-    // Check GPT header at LBA 1 (4 KiB sectors).
+/// Find the byte offset of the unique `Apple_APFS_ISC` partition inside a GPT disk.
+/// Verifies both the GPT header CRC-32 and the partition entry array CRC-32.
+fn find_isc_gpt_partition_offset(file: &File) -> io::Result<u64> {
+    // Check GPT header at LBA 1 (4 KiB sectors on Apple NVMe).
     let hdr = read_block(file, 0, 1)?;
     if &hdr[0..8] != b"EFI PART" {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "neither direct APFS NXSB nor GPT EFI PART found",
+            "GPT EFI PART signature not found at LBA 1",
         ));
     }
+
+    let hdr_size = le32(&hdr, 12) as usize;
+    if hdr_size < 92 || hdr_size > APFS_BLOCK_SIZE {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid GPT header size",
+        ));
+    }
+    let stored_hdr_crc = le32(&hdr, 16);
+    let mut hdr_for_crc = hdr[..hdr_size].to_vec();
+    hdr_for_crc[16..20].fill(0);
+    if crc32_iso_hdlc(&hdr_for_crc) != stored_hdr_crc {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "GPT header CRC-32 mismatch",
+        ));
+    }
+
     let part_lba = le64(&hdr, 72);
     let num_parts = le32(&hdr, 80) as usize;
     let part_sz = le32(&hdr, 84) as usize;
+    let stored_arr_crc = le32(&hdr, 88);
     if part_sz < 128 || num_parts == 0 || num_parts > 1024 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -134,6 +149,12 @@ fn find_isc_partition_offset(file: &File) -> io::Result<u64> {
     for i in 0..nblks {
         let b = read_block(file, 0, part_lba + i as u64)?;
         table[i * APFS_BLOCK_SIZE..(i + 1) * APFS_BLOCK_SIZE].copy_from_slice(&b);
+    }
+    if crc32_iso_hdlc(&table[..table_bytes]) != stored_arr_crc {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "GPT partition array CRC-32 mismatch",
+        ));
     }
 
     let mut found = None;
@@ -157,6 +178,49 @@ fn find_isc_partition_offset(file: &File) -> io::Result<u64> {
             "Apple_APFS_ISC partition not found in GPT",
         )
     })
+}
+
+/// Auto-discover the unique whole-disk block device under `/sys/block` whose GPT
+/// contains an `Apple_APFS_ISC` partition (`69646961-6700-11aa-aa11-00306543ecac`).
+/// Fails closed if zero or more than one matching disk is found.
+pub fn discover_isc_block_device() -> io::Result<PathBuf> {
+    let mut matches = Vec::new();
+    for entry in fs::read_dir("/sys/block")? {
+        let entry = entry?;
+        // Only inspect hardware-backed block devices (skip loop/ram/zram/dm).
+        if !entry.path().join("device").exists() {
+            continue;
+        }
+        let dev_path = Path::new("/dev").join(entry.file_name());
+        let Ok(f) = File::open(&dev_path) else {
+            continue;
+        };
+        if find_isc_gpt_partition_offset(&f).is_ok() {
+            matches.push(dev_path);
+        }
+    }
+
+    match matches.len() {
+        1 => Ok(matches.pop().unwrap()),
+        0 => Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "no block device with Apple_APFS_ISC GPT partition found",
+        )),
+        n => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("ambiguous: {n} block devices contain Apple_APFS_ISC: {matches:?}"),
+        )),
+    }
+}
+
+/// Detect whether `file` begins with an APFS NXSB directly or a GPT disk
+/// containing `Apple_APFS_ISC`.
+fn find_isc_partition_offset(file: &File) -> io::Result<u64> {
+    let blk0 = read_block(file, 0, 0)?;
+    if &blk0[32..36] == NX_MAGIC && le64(&blk0, 0) == apfs_fletcher64(&blk0) {
+        return Ok(0);
+    }
+    find_isc_gpt_partition_offset(file)
 }
 
 fn walk_omap(

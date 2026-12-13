@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! apple-xarmd: Clean-room Apple SEP Gigalocker (xarm) userspace storage daemon.
 //!
-//! Default mode is `--read-only` unless `--allow-writes` is explicitly passed.
+//! Auto-discovers the unique NVMe disk containing `Apple_APFS_ISC` by GPT type
+//! GUID, the `apple-sep-xarm` RPMSG endpoint, and `/chosen/apple,apfs-preboot-uuid`.
+//!
+//! Strictly read-only (`O_RDONLY`) unless `--allow-writes` is explicitly passed.
 
 mod apfs;
 mod crc;
@@ -9,73 +12,30 @@ mod gl;
 mod xarm;
 
 use std::env;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::apfs::resolve_gigalocker_extents;
+use crate::apfs::{discover_isc_block_device, resolve_gigalocker_extents};
 use crate::gl::{ExtentFileBackend, GlStore};
 use crate::xarm::{parse_uuid_str, XarmDispatcher, XarmMsg, MAX_OOL_FRAME};
 
-const DEFAULT_UUID_PATH: &str = "/sys/firmware/devicetree/base/chosen/apple,apfs-preboot-uuid";
-const DEFAULT_NVME_PATH: &str = "/dev/nvme0n1";
+const OS_UUID_DT_PATH: &str = "/sys/firmware/devicetree/base/chosen/apple,apfs-preboot-uuid";
 const RPMSG_CLASS_DIR: &str = "/sys/class/rpmsg";
 
-struct Config {
-    rpmsg_dev: Option<PathBuf>,
-    nvme_path: PathBuf,
-    uuid_path: PathBuf,
-    audit_log: Option<PathBuf>,
-    read_only: bool,
-    protect_foreign_leaves: bool,
-}
-
-fn parse_args() -> Result<Config, String> {
-    let mut cfg = Config {
-        rpmsg_dev: None,
-        nvme_path: PathBuf::from(DEFAULT_NVME_PATH),
-        uuid_path: PathBuf::from(DEFAULT_UUID_PATH),
-        audit_log: None,
-        read_only: true,
-        protect_foreign_leaves: true,
-    };
-
-    let mut args = env::args().skip(1);
-    while let Some(arg) = args.next() {
+fn parse_allow_writes() -> Result<bool, String> {
+    let mut allow_writes = false;
+    for arg in env::args().skip(1) {
         match arg.as_str() {
-            "--rpmsg" => {
-                cfg.rpmsg_dev = Some(PathBuf::from(
-                    args.next().ok_or("--rpmsg requires a path")?,
-                ));
-            }
-            "--nvme" => {
-                cfg.nvme_path = PathBuf::from(args.next().ok_or("--nvme requires a path")?);
-            }
-            "--uuid-file" => {
-                cfg.uuid_path = PathBuf::from(args.next().ok_or("--uuid-file requires a path")?);
-            }
-            "--audit-log" => {
-                cfg.audit_log = Some(PathBuf::from(
-                    args.next().ok_or("--audit-log requires a path")?,
-                ));
-            }
-            "--read-only" => cfg.read_only = true,
-            "--allow-writes" => cfg.read_only = false,
-            "--allow-foreign-leaf-writes" => cfg.protect_foreign_leaves = false,
+            "--allow-writes" => allow_writes = true,
             "--help" | "-h" => {
-                return Err(
-                    "Usage: apple-xarmd [--rpmsg /dev/rpmsgN] [--nvme /dev/nvme0n1] \
-                     [--uuid-file PATH] [--audit-log PATH] [--read-only | --allow-writes] \
-                     [--allow-foreign-leaf-writes]"
-                        .to_string(),
-                );
+                return Err("Usage: apple-xarmd [--allow-writes]".to_string());
             }
-            other => return Err(format!("unknown argument: {other}")),
+            other => return Err(format!("unknown argument: {other}\nUsage: apple-xarmd [--allow-writes]")),
         }
     }
-
-    Ok(cfg)
+    Ok(allow_writes)
 }
 
 fn discover_xarm_rpmsg() -> io::Result<PathBuf> {
@@ -84,8 +44,7 @@ fn discover_xarm_rpmsg() -> io::Result<PathBuf> {
         let name_path = entry.path().join("name");
         if let Ok(name) = fs::read_to_string(&name_path) {
             if name.trim() == "apple-sep-xarm" {
-                let dev_name = entry.file_name();
-                return Ok(Path::new("/dev").join(dev_name));
+                return Ok(Path::new("/dev").join(entry.file_name()));
             }
         }
     }
@@ -102,55 +61,46 @@ fn load_os_uuid(path: &Path) -> Option<[u8; 16]> {
         u.copy_from_slice(&raw);
         return Some(u);
     }
-    let s = String::from_utf8_lossy(&raw);
-    parse_uuid_str(&s)
+    parse_uuid_str(&String::from_utf8_lossy(&raw))
 }
 
-fn log_audit(audit: &mut Option<File>, line: &str) {
+fn log_line(line: &str) {
     let ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs_f64())
         .unwrap_or(0.0);
     eprintln!("[xarmd {ts:.3}] {line}");
-    if let Some(f) = audit.as_mut() {
-        let _ = writeln!(f, "{{\"ts\":{ts:.6},\"msg\":{line:?}}}");
-        let _ = f.sync_data();
-    }
 }
 
 fn main() {
-    let cfg = match parse_args() {
-        Ok(c) => c,
+    let allow_writes = match parse_allow_writes() {
+        Ok(v) => v,
         Err(msg) => {
             eprintln!("{msg}");
             std::process::exit(2);
         }
     };
+    let read_only = !allow_writes;
 
-    let mut audit = cfg.audit_log.as_ref().map(|p| {
-        OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(p)
-            .expect("failed to open audit log")
+    let nvme_path = discover_isc_block_device().unwrap_or_else(|e| {
+        eprintln!("failed to auto-discover Apple_APFS_ISC block device (failing closed): {e}");
+        std::process::exit(1);
     });
 
-    log_audit(
-        &mut audit,
-        &format!(
-            "starting (mode={}, protect_foreign_leaves={}, nvme={})",
-            if cfg.read_only { "READ-ONLY" } else { "READ-WRITE" },
-            cfg.protect_foreign_leaves,
-            cfg.nvme_path.display()
-        ),
-    );
+    log_line(&format!(
+        "starting (mode={}, nvme={})",
+        if read_only { "READ-ONLY" } else { "READ-WRITE" },
+        nvme_path.display()
+    ));
 
+    // Gate write access at the OS file-descriptor level: without --allow-writes,
+    // the block device is opened strictly O_RDONLY.
     let nvme_file = OpenOptions::new()
         .read(true)
-        .write(!cfg.read_only)
-        .open(&cfg.nvme_path)
+        .write(allow_writes)
+        .open(&nvme_path)
         .unwrap_or_else(|e| {
-            eprintln!("failed to open {}: {e}", cfg.nvme_path.display());
+            eprintln!("failed to open {}: {e}", nvme_path.display());
             std::process::exit(1);
         });
 
@@ -158,42 +108,32 @@ fn main() {
         eprintln!("APFS .gl pre-flight failed (failing closed): {e}");
         std::process::exit(1);
     });
-    log_audit(
-        &mut audit,
-        &format!(
-            "resolved .gl '{}' size={}B xid={} extents={:?}",
-            resolved.filename, resolved.file_size, resolved.container_xid, resolved.extents
-        ),
-    );
+    log_line(&format!(
+        "resolved .gl '{}' size={}B xid={} extents={:?}",
+        resolved.filename, resolved.file_size, resolved.container_xid, resolved.extents
+    ));
 
     let backend = ExtentFileBackend::new(nvme_file, resolved.extents, resolved.file_size);
     let (store, repair) =
-        GlStore::open_and_repair(backend, cfg.read_only, cfg.protect_foreign_leaves, true)
-            .unwrap_or_else(|e| {
-                eprintln!(".gl boot repair / root check failed (failing closed): {e:?}");
-                std::process::exit(1);
-            });
-    log_audit(&mut audit, &format!("boot repair complete: {repair:?}"));
-
-    let os_uuid = load_os_uuid(&cfg.uuid_path);
-    log_audit(
-        &mut audit,
-        &format!(
-            "os_uuid={} (from {})",
-            os_uuid
-                .map(|u| xarm::format_hex(&u))
-                .unwrap_or_else(|| "NONE".to_string()),
-            cfg.uuid_path.display()
-        ),
-    );
-
-    let rpmsg_path = cfg.rpmsg_dev.unwrap_or_else(|| {
-        discover_xarm_rpmsg().unwrap_or_else(|e| {
-            eprintln!("failed to find apple-sep-xarm rpmsg device: {e}");
+        GlStore::open_and_repair(backend, read_only, true, true).unwrap_or_else(|e| {
+            eprintln!(".gl boot repair / root check failed (failing closed): {e:?}");
             std::process::exit(1);
-        })
+        });
+    log_line(&format!("boot repair complete: {repair:?}"));
+
+    let os_uuid = load_os_uuid(Path::new(OS_UUID_DT_PATH));
+    log_line(&format!(
+        "os_uuid={} (from {OS_UUID_DT_PATH})",
+        os_uuid
+            .map(|u| xarm::format_hex(&u))
+            .unwrap_or_else(|| "NONE".to_string())
+    ));
+
+    let rpmsg_path = discover_xarm_rpmsg().unwrap_or_else(|e| {
+        eprintln!("failed to find apple-sep-xarm rpmsg device: {e}");
+        std::process::exit(1);
     });
-    log_audit(&mut audit, &format!("opening {}", rpmsg_path.display()));
+    log_line(&format!("opening {}", rpmsg_path.display()));
 
     let mut rpmsg = OpenOptions::new()
         .read(true)
@@ -210,19 +150,19 @@ fn main() {
     loop {
         let n = match rpmsg.read(&mut rx_buf) {
             Ok(0) => {
-                log_audit(&mut audit, "EOF on rpmsg device; exiting cleanly");
+                log_line("EOF on rpmsg device; exiting cleanly");
                 break;
             }
             Ok(n) => n,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) => {
-                log_audit(&mut audit, &format!("rpmsg read error: {e}; exiting"));
+                log_line(&format!("rpmsg read error: {e}; exiting"));
                 std::process::exit(1);
             }
         };
 
         if n < 8 {
-            log_audit(&mut audit, &format!("ignoring short rpmsg frame ({n} B)"));
+            log_line(&format!("ignoring short rpmsg frame ({n} B)"));
             continue;
         }
 
@@ -231,21 +171,18 @@ fn main() {
         let ool_out = &rx_buf[8..n];
 
         let (reply_opt, summary) = disp.handle(req, ool_out);
-        log_audit(
-            &mut audit,
-            &format!(
-                "RX tag={:#04x} op={:#04x} len={} bank={} | {summary}",
-                req.tag,
-                req.op_or_status,
-                req.length,
-                req.bank_or_flags & 1
-            ),
-        );
+        log_line(&format!(
+            "RX tag={:#04x} op={:#04x} len={} bank={} | {summary}",
+            req.tag,
+            req.op_or_status,
+            req.length,
+            req.bank_or_flags & 1
+        ));
 
         if let Some(reply) = reply_opt {
             let frame = reply.to_rpmsg_frame();
             if let Err(e) = rpmsg.write_all(&frame) {
-                log_audit(&mut audit, &format!("rpmsg write error: {e}; exiting"));
+                log_line(&format!("rpmsg write error: {e}; exiting"));
                 std::process::exit(1);
             }
         }
