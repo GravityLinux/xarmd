@@ -14,7 +14,7 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::apfs::resolve_gigalocker_extents;
+use crate::apfs::{resolve_gigalocker_extents, PhysicalExtent};
 use crate::gl::{ExtentFileBackend, GlStore};
 use crate::xarm::{parse_uuid_str, XarmDispatcher, XarmMsg, MAX_OOL_FRAME};
 
@@ -25,6 +25,7 @@ const RPMSG_CLASS_DIR: &str = "/sys/class/rpmsg";
 struct Config {
     rpmsg_dev: Option<PathBuf>,
     nvme_path: PathBuf,
+    gl_file: Option<PathBuf>,
     uuid_path: PathBuf,
     audit_log: Option<PathBuf>,
     read_only: bool,
@@ -35,6 +36,7 @@ fn parse_args() -> Result<Config, String> {
     let mut cfg = Config {
         rpmsg_dev: None,
         nvme_path: PathBuf::from(DEFAULT_NVME_PATH),
+        gl_file: None,
         uuid_path: PathBuf::from(DEFAULT_UUID_PATH),
         audit_log: None,
         read_only: true,
@@ -52,6 +54,11 @@ fn parse_args() -> Result<Config, String> {
             "--nvme" => {
                 cfg.nvme_path = PathBuf::from(args.next().ok_or("--nvme requires a path")?);
             }
+            "--gl-file" => {
+                cfg.gl_file = Some(PathBuf::from(
+                    args.next().ok_or("--gl-file requires a path")?,
+                ));
+            }
             "--uuid-file" => {
                 cfg.uuid_path = PathBuf::from(args.next().ok_or("--uuid-file requires a path")?);
             }
@@ -65,7 +72,7 @@ fn parse_args() -> Result<Config, String> {
             "--allow-foreign-leaf-writes" => cfg.protect_foreign_leaves = false,
             "--help" | "-h" => {
                 return Err(
-                    "Usage: apple-xarmd [--rpmsg /dev/rpmsgN] [--nvme /dev/nvme0n1] \
+                    "Usage: apple-xarmd [--rpmsg /dev/rpmsgN] [--nvme /dev/nvme0n1 | --gl-file PATH] \
                      [--uuid-file PATH] [--audit-log PATH] [--read-only | --allow-writes] \
                      [--allow-foreign-leaf-writes]"
                         .to_string(),
@@ -73,6 +80,10 @@ fn parse_args() -> Result<Config, String> {
             }
             other => return Err(format!("unknown argument: {other}")),
         }
+    }
+
+    if cfg.gl_file.is_some() && !cfg.read_only {
+        return Err("--gl-file is only permitted with --read-only".to_string());
     }
 
     Ok(cfg)
@@ -145,28 +156,61 @@ fn main() {
         ),
     );
 
-    let nvme_file = OpenOptions::new()
-        .read(true)
-        .write(!cfg.read_only)
-        .open(&cfg.nvme_path)
-        .unwrap_or_else(|e| {
-            eprintln!("failed to open {}: {e}", cfg.nvme_path.display());
+    let backend = if let Some(ref gl_path) = cfg.gl_file {
+        let gl_file = OpenOptions::new()
+            .read(true)
+            .open(gl_path)
+            .unwrap_or_else(|e| {
+                eprintln!("failed to open {}: {e}", gl_path.display());
+                std::process::exit(1);
+            });
+        let file_size = gl_file
+            .metadata()
+            .unwrap_or_else(|e| {
+                eprintln!("failed to stat {}: {e}", gl_path.display());
+                std::process::exit(1);
+            })
+            .len();
+        log_audit(
+            &mut audit,
+            &format!(
+                "using direct read-only .gl file '{}' ({file_size} B)",
+                gl_path.display()
+            ),
+        );
+        ExtentFileBackend::new(
+            gl_file,
+            vec![PhysicalExtent {
+                logical_off: 0,
+                phys_byte_off: 0,
+                len: file_size,
+            }],
+            file_size,
+        )
+    } else {
+        let nvme_file = OpenOptions::new()
+            .read(true)
+            .write(!cfg.read_only)
+            .open(&cfg.nvme_path)
+            .unwrap_or_else(|e| {
+                eprintln!("failed to open {}: {e}", cfg.nvme_path.display());
+                std::process::exit(1);
+            });
+
+        let resolved = resolve_gigalocker_extents(&nvme_file).unwrap_or_else(|e| {
+            eprintln!("APFS .gl pre-flight failed (failing closed): {e}");
             std::process::exit(1);
         });
+        log_audit(
+            &mut audit,
+            &format!(
+                "resolved .gl '{}' size={}B xid={} extents={:?}",
+                resolved.filename, resolved.file_size, resolved.container_xid, resolved.extents
+            ),
+        );
 
-    let resolved = resolve_gigalocker_extents(&nvme_file).unwrap_or_else(|e| {
-        eprintln!("APFS .gl pre-flight failed (failing closed): {e}");
-        std::process::exit(1);
-    });
-    log_audit(
-        &mut audit,
-        &format!(
-            "resolved .gl '{}' size={}B xid={} extents={:?}",
-            resolved.filename, resolved.file_size, resolved.container_xid, resolved.extents
-        ),
-    );
-
-    let backend = ExtentFileBackend::new(nvme_file, resolved.extents, resolved.file_size);
+        ExtentFileBackend::new(nvme_file, resolved.extents, resolved.file_size)
+    };
     let (store, repair) =
         GlStore::open_and_repair(backend, cfg.read_only, cfg.protect_foreign_leaves, true)
             .unwrap_or_else(|e| {
