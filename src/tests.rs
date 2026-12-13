@@ -165,24 +165,32 @@ fn test_read_only_mode_blocks_all_writes_and_serves_boot() {
     let (r, _) = disp.handle(make_req(OP_ANALYTICS, 0x18, 5, 0, 0), &[1, 0x48, 0x07, 0, 0]);
     assert_eq!(r.unwrap().msg.op_or_status, STATUS_OK);
 
-    // 6. Write root in read-only mode -> EINVAL and ZERO disk writes
+    // 6. Write root in read-only mode -> EINVAL, rich dry-run telemetry, and ZERO disk writes
     let payload = b"new-bank0-root";
     let crc = crc16_ccitt_false(payload);
-    let (r, _) = disp.handle(
+    let (r, summary) = disp.handle(
         make_req(OP_WRITE_ROOT, 0x20, payload.len() as u16, 0, crc),
         payload,
     );
     assert_eq!(r.unwrap().msg.op_or_status, STATUS_EINVAL);
+    assert!(
+        summary.contains("DRY-RUN blocked before write (would write slot Some(1) -> 0, gen=12"),
+        "unexpected dry-run summary: {summary}"
+    );
 
     // 6b. Delete absent UUID in read-only mode -> OK (zero-write no-op, spec §1.3)
     let absent_uuid = [0x49u8; 16];
     let (r, _) = disp.handle(make_req(OP_DELETE_UUID, 0x22, 16, 0, 0), &absent_uuid);
     assert_eq!(r.unwrap().msg.op_or_status, STATUS_OK);
 
-    // 6c. Delete present UUID in read-only mode -> EINVAL and ZERO disk writes
+    // 6c. Delete present foreign UUID in read-only mode -> foreign-leaf guard fires before dry-run
     let present_uuid = [0xaau8; 16];
-    let (r, _) = disp.handle(make_req(OP_DELETE_UUID, 0x23, 16, 0, 0), &present_uuid);
+    let (r, summary) = disp.handle(make_req(OP_DELETE_UUID, 0x23, 16, 0, 0), &present_uuid);
     assert_eq!(r.unwrap().msg.op_or_status, STATUS_EINVAL);
+    assert!(
+        summary.contains("refusing to modify foreign leaf"),
+        "expected foreign-leaf check before read-only dry-run: {summary}"
+    );
 
     // 7. Unknown opcode -> EINVAL
     let (r, _) = disp.handle(make_req(0x14, 0x21, 0, 0, 0), &[]);

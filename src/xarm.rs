@@ -252,7 +252,7 @@ impl<B: BlockBackend> XarmDispatcher<B> {
                                 msg: req.reply(st, 0, bank),
                                 ool_in: Vec::new(),
                             }),
-                            format!("WRITE_ROOT bank={bank} len={len} -> ERR {st:#04x} ({err:?})"),
+                            format!("WRITE_ROOT bank={bank} len={len} -> ERR {st:#04x} ({err})"),
                         )
                     }
                 }
@@ -367,7 +367,7 @@ impl<B: BlockBackend> XarmDispatcher<B> {
                                 ool_in: Vec::new(),
                             }),
                             format!(
-                                "WRITE_UUID bank={bank} {} -> ERR {st:#04x} ({err:?})",
+                                "WRITE_UUID bank={bank} {} -> ERR {st:#04x} ({err})",
                                 format_hex(&uuid)
                             ),
                         )
@@ -412,7 +412,7 @@ impl<B: BlockBackend> XarmDispatcher<B> {
                                 ool_in: Vec::new(),
                             }),
                             format!(
-                                "DELETE_UUID bank={bank} {} -> ERR {st:#04x} ({err:?})",
+                                "DELETE_UUID bank={bank} {} -> ERR {st:#04x} ({err})",
                                 format_hex(&uuid)
                             ),
                         )
@@ -462,7 +462,8 @@ impl<B: BlockBackend> XarmDispatcher<B> {
 fn map_store_error(err: &StoreError) -> u8 {
     match err {
         StoreError::Io(_) | StoreError::NoFreeSlot | StoreError::VerifyMismatch { .. } => STATUS_EIO,
-        StoreError::ReadOnly
+        StoreError::ReadOnlyPut { .. }
+        | StoreError::ReadOnlyDelete { .. }
         | StoreError::PayloadTooLarge
         | StoreError::ForeignRecordProtected(_)
         | StoreError::MissingRoots { .. } => STATUS_EINVAL,

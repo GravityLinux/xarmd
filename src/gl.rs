@@ -110,7 +110,17 @@ pub struct RecordEntry {
 
 #[derive(Debug)]
 pub enum StoreError {
-    ReadOnly,
+    ReadOnlyPut {
+        old_slot: Option<usize>,
+        new_slot: usize,
+        new_gen: u64,
+        crc32: u32,
+        logical_off: u64,
+    },
+    ReadOnlyDelete {
+        slot: usize,
+        logical_off: u64,
+    },
     NoFreeSlot,
     PayloadTooLarge,
     ForeignRecordProtected(RecordKey),
@@ -122,7 +132,20 @@ pub enum StoreError {
 impl std::fmt::Display for StoreError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            StoreError::ReadOnly => write!(f, "gigalocker store is mounted read-only"),
+            StoreError::ReadOnlyPut {
+                old_slot,
+                new_slot,
+                new_gen,
+                crc32,
+                logical_off,
+            } => write!(
+                f,
+                "DRY-RUN blocked before write (would write slot {old_slot:?} -> {new_slot}, gen={new_gen}, crc32={crc32:#010x}, off={logical_off:#x})"
+            ),
+            StoreError::ReadOnlyDelete { slot, logical_off } => write!(
+                f,
+                "DRY-RUN blocked before erase (would zero 4 KiB at slot {slot}, off={logical_off:#x})"
+            ),
             StoreError::NoFreeSlot => write!(f, "no free gigalocker slot available"),
             StoreError::PayloadTooLarge => write!(f, "gigalocker payload exceeds slot capacity"),
             StoreError::ForeignRecordProtected(k) => write!(
@@ -534,9 +557,6 @@ impl<B: BlockBackend> GlStore<B> {
         key: RecordKey,
         payload: &[u8],
     ) -> Result<(usize, Option<usize>, u64), StoreError> {
-        if self.read_only {
-            return Err(StoreError::ReadOnly);
-        }
         if payload.is_empty() || payload.len() > GL_MAX_PAYLOAD {
             return Err(StoreError::PayloadTooLarge);
         }
@@ -549,17 +569,34 @@ impl<B: BlockBackend> GlStore<B> {
         let new_gen = self.max_generation.checked_add(1).ok_or_else(|| {
             io::Error::new(io::ErrorKind::Other, "generation counter overflow")
         })?;
+        let crc32 = crc32_iso_hdlc(payload);
 
         let mut slot_buf = vec![0u8; GL_SLOT_SIZE];
         slot_buf[0] = 0; // flag
         slot_buf[1] = key.kind;
         slot_buf[2..18].copy_from_slice(&key.uuid);
         slot_buf[18..22].copy_from_slice(&(payload.len() as u32).to_le_bytes());
-        slot_buf[22..26].copy_from_slice(&crc32_iso_hdlc(payload).to_le_bytes());
+        slot_buf[22..26].copy_from_slice(&crc32.to_le_bytes());
         slot_buf[26..34].copy_from_slice(&new_gen.to_le_bytes());
         slot_buf[GL_HEADER_SIZE..GL_HEADER_SIZE + payload.len()].copy_from_slice(payload);
 
         let new_off = (new_slot * GL_SLOT_SIZE) as u64;
+
+        // Read-only dry-run gate: placed immediately before any disk/state mutation.
+        // Exercises an O_DIRECT read of the exact target slot to prove extent mapping
+        // and sector reachability would succeed if --allow-writes were enabled.
+        if self.read_only {
+            let mut probe = vec![0u8; GL_SLOT_SIZE];
+            self.backend.read_exact_at(new_off, &mut probe)?;
+            return Err(StoreError::ReadOnlyPut {
+                old_slot,
+                new_slot,
+                new_gen,
+                crc32,
+                logical_off: new_off,
+            });
+        }
+
         // Step 1: Write complete 0x9000-byte new slot and flush durably.
         if let Err(err) = self.backend.write_all_and_flush(new_off, &slot_buf) {
             // Best-effort rollback of new_slot and latch fail-closed for the rest of this boot.
@@ -624,17 +661,23 @@ impl<B: BlockBackend> GlStore<B> {
         let Some(existing) = self.records.get(&key) else {
             return Ok(None);
         };
-        if self.read_only {
-            return Err(StoreError::ReadOnly);
-        }
         if self.protect_foreign_leaves && self.foreign_leaves.contains(&key) {
             return Err(StoreError::ForeignRecordProtected(key));
         }
 
         let slot = existing.slot;
+        let off = (slot * GL_SLOT_SIZE) as u64;
+        if self.read_only {
+            let mut probe = vec![0u8; GL_ERASE_BLOCK_SIZE];
+            self.backend.read_exact_at(off, &mut probe)?;
+            return Err(StoreError::ReadOnlyDelete {
+                slot,
+                logical_off: off,
+            });
+        }
+
         let zeros = [0u8; GL_ERASE_BLOCK_SIZE];
-        self.backend
-            .write_all_and_flush((slot * GL_SLOT_SIZE) as u64, &zeros)?;
+        self.backend.write_all_and_flush(off, &zeros)?;
 
         self.occupied_slots[slot] = false;
         self.records.remove(&key);
