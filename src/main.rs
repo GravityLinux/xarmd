@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::apfs::{discover_isc_block_device, resolve_gigalocker_extents};
-use crate::gl::{ExtentFileBackend, GlStore};
+use crate::gl::{open_block_direct, ExtentFileBackend, GlStore};
 use crate::xarm::{parse_uuid_str, XarmDispatcher, XarmMsg, MAX_OOL_FRAME};
 
 const OS_UUID_DT_PATH: &str = "/sys/firmware/devicetree/base/chosen/apple,apfs-preboot-uuid";
@@ -82,28 +82,33 @@ fn main() {
     };
     let read_only = !allow_writes;
 
+    // 1. Discover apple-sep-xarm RPMSG endpoint (do not open until .gl preflight passes).
+    let rpmsg_path = discover_xarm_rpmsg().unwrap_or_else(|e| {
+        eprintln!("failed to find apple-sep-xarm rpmsg device (failing closed): {e}");
+        std::process::exit(1);
+    });
+
+    // 2. Discover unique NVMe disk containing Apple_APFS_ISC by GPT type GUID.
     let nvme_path = discover_isc_block_device().unwrap_or_else(|e| {
         eprintln!("failed to auto-discover Apple_APFS_ISC block device (failing closed): {e}");
         std::process::exit(1);
     });
 
     log_line(&format!(
-        "starting (mode={}, nvme={})",
+        "starting (mode={}, o_direct=true, nvme={}, rpmsg={})",
         if read_only { "READ-ONLY" } else { "READ-WRITE" },
-        nvme_path.display()
+        nvme_path.display(),
+        rpmsg_path.display()
     ));
 
     // Gate write access at the OS file-descriptor level: without --allow-writes,
-    // the block device is opened strictly O_RDONLY.
-    let nvme_file = OpenOptions::new()
-        .read(true)
-        .write(allow_writes)
-        .open(&nvme_path)
-        .unwrap_or_else(|e| {
-            eprintln!("failed to open {}: {e}", nvme_path.display());
-            std::process::exit(1);
-        });
+    // the block device is opened strictly O_RDONLY | O_DIRECT.
+    let nvme_file = open_block_direct(&nvme_path, allow_writes).unwrap_or_else(|e| {
+        eprintln!("failed to open {} with O_DIRECT: {e}", nvme_path.display());
+        std::process::exit(1);
+    });
 
+    // 3. Resolve .gl physical extents via read-only APFS parsing.
     let resolved = resolve_gigalocker_extents(&nvme_file).unwrap_or_else(|e| {
         eprintln!("APFS .gl pre-flight failed (failing closed): {e}");
         std::process::exit(1);
@@ -113,6 +118,7 @@ fn main() {
         resolved.filename, resolved.file_size, resolved.container_xid, resolved.extents
     ));
 
+    // 4. Parse all 170 .gl slots, verify CRC-32s, and require both roots.
     let backend = ExtentFileBackend::new(nvme_file, resolved.extents, resolved.file_size);
     let (store, repair) =
         GlStore::open_and_repair(backend, read_only, true, true).unwrap_or_else(|e| {
@@ -120,6 +126,13 @@ fn main() {
             std::process::exit(1);
         });
     log_line(&format!("boot repair complete: {repair:?}"));
+
+    // 5. Startup dry-run preflight: identify next update/append slots and verify O_DIRECT reachability.
+    let preflight = store.preflight_dry_run().unwrap_or_else(|e| {
+        eprintln!(".gl startup preflight dry-run failed (failing closed): {e}");
+        std::process::exit(1);
+    });
+    log_line(&format!("preflight dry-run OK: {preflight:?}"));
 
     let os_uuid = load_os_uuid(Path::new(OS_UUID_DT_PATH));
     log_line(&format!(
@@ -129,10 +142,7 @@ fn main() {
             .unwrap_or_else(|| "NONE".to_string())
     ));
 
-    let rpmsg_path = discover_xarm_rpmsg().unwrap_or_else(|e| {
-        eprintln!("failed to find apple-sep-xarm rpmsg device: {e}");
-        std::process::exit(1);
-    });
+    // 6. All preflight checks passed; open RPMSG and start servicing xarm.
     log_line(&format!("opening {}", rpmsg_path.display()));
 
     let mut rpmsg = OpenOptions::new()

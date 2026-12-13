@@ -447,20 +447,60 @@ fn test_multi_extent_file_backend_spans_boundary() {
     ];
     let mut backend = ExtentFileBackend::new(file, extents, 0x5000);
 
-    // Write 4096 bytes spanning the logical 0x2000 extent boundary (0x1800..0x2800).
-    let pattern: Vec<u8> = (0..4096).map(|i| ((i * 31 + 7) & 0xff) as u8).collect();
-    backend.write_all_and_flush(0x1800, &pattern).unwrap();
+    // Unaligned O_DIRECT offset MUST be rejected.
+    let pattern: Vec<u8> = (0..8192).map(|i| ((i * 31 + 7) & 0xff) as u8).collect();
+    assert!(backend.write_all_and_flush(0x1800, &pattern[..4096]).is_err());
 
-    let mut readback = vec![0u8; 4096];
-    backend.read_exact_at(0x1800, &mut readback).unwrap();
+    // Write 8192 bytes (4 KiB-aligned) spanning the logical 0x2000 extent boundary (0x1000..0x3000).
+    backend.write_all_and_flush(0x1000, &pattern).unwrap();
+
+    let mut readback = vec![0u8; 8192];
+    backend.read_exact_at(0x1000, &mut readback).unwrap();
     assert_eq!(readback, pattern);
 
     // Verify physical placement in the raw backing image:
-    // logical [0x1800..0x2000] -> phys [0x5800..0x6000]
-    // logical [0x2000..0x2800] -> phys [0x1000..0x1800]
+    // logical [0x1000..0x2000] -> phys [0x5000..0x6000]
+    // logical [0x2000..0x3000] -> phys [0x1000..0x2000]
     let raw = std::fs::read(&tmp_path).unwrap();
-    assert_eq!(&raw[0x5800..0x6000], &pattern[..0x800]);
-    assert_eq!(&raw[0x1000..0x1800], &pattern[0x800..]);
+    assert_eq!(&raw[0x5000..0x6000], &pattern[..0x1000]);
+    assert_eq!(&raw[0x1000..0x2000], &pattern[0x1000..]);
 
     let _ = std::fs::remove_file(&tmp_path);
+}
+
+#[test]
+fn test_aligned_buf_and_preflight_dry_run() {
+    use crate::gl::{AlignedBuf, IO_ALIGN};
+
+    let buf = AlignedBuf::new_zeroed(GL_SLOT_SIZE).unwrap();
+    assert_eq!(buf.as_slice().len(), GL_SLOT_SIZE);
+    assert_eq!((buf.as_slice().as_ptr() as usize) % IO_ALIGN, 0);
+    assert!(AlignedBuf::new_zeroed(123).is_err());
+
+    // Seeded backend has slots 1,2,4,6 occupied -> free slots start at 0, 3, 5, ...
+    let (store, _) = GlStore::open_and_repair(seeded_backend(), true, true, true).unwrap();
+    let pf = store.preflight_dry_run().unwrap();
+    assert_eq!(pf.free_slots, GL_NUM_SLOTS - 4);
+    assert_eq!(pf.bank0_root_slot, 1);
+    assert_eq!(pf.bank1_root_slot, 6);
+    assert_eq!(pf.next_update_slot, 0);
+    assert_eq!(pf.next_append_slot, 3);
+    assert_eq!(pf.next_generation, 12);
+
+    // Fill 169 of 170 slots (only 1 free slot left) -> preflight MUST fail closed
+    // because a new-leaf append cannot preserve the reserved spare slot.
+    let mut almost_full = MemBackend::new_empty();
+    almost_full.seed_slot(0, KIND_BANK0_ROOT, ZERO_UUID, 1, b"r0");
+    almost_full.seed_slot(1, KIND_BANK1_ROOT, ZERO_UUID, 2, b"r1");
+    for s in 2..(GL_NUM_SLOTS - 1) {
+        let mut u = [0u8; 16];
+        u[0] = (s & 0xff) as u8;
+        u[1] = 1;
+        almost_full.seed_slot(s, KIND_BANK0_LEAF, u, s as u64 + 10, b"leaf");
+    }
+    let (store_full, _) = GlStore::open_and_repair(almost_full, true, true, true).unwrap();
+    assert!(matches!(
+        store_full.preflight_dry_run(),
+        Err(StoreError::NoFreeSlot)
+    ));
 }

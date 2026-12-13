@@ -14,6 +14,7 @@ use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 
 use crate::crc::{apfs_fletcher64, crc32_iso_hdlc};
+use crate::gl::{open_block_direct, AlignedPage};
 
 const SECTOR_SIZE: u64 = 4096;
 const APFS_BLOCK_SIZE: usize = 4096;
@@ -81,14 +82,14 @@ fn le64(b: &[u8], off: usize) -> u64 {
 }
 
 fn read_block(file: &File, base_byte_off: u64, blk: u64) -> io::Result<[u8; APFS_BLOCK_SIZE]> {
-    let mut buf = [0u8; APFS_BLOCK_SIZE];
+    let mut page = AlignedPage([0u8; APFS_BLOCK_SIZE]);
     let byte_off = base_byte_off
         .checked_add(blk.checked_mul(APFS_BLOCK_SIZE as u64).ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidData, "APFS block offset overflow")
         })?)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "partition offset overflow"))?;
-    file.read_exact_at(&mut buf, byte_off)?;
-    Ok(buf)
+    file.read_exact_at(&mut page.0, byte_off)?;
+    Ok(page.0)
 }
 
 fn verify_apfs_block(buf: &[u8; APFS_BLOCK_SIZE], ctx: &str) -> io::Result<()> {
@@ -192,7 +193,7 @@ pub fn discover_isc_block_device() -> io::Result<PathBuf> {
             continue;
         }
         let dev_path = Path::new("/dev").join(entry.file_name());
-        let Ok(f) = File::open(&dev_path) else {
+        let Ok(f) = open_block_direct(&dev_path, false) else {
             continue;
         };
         if find_isc_gpt_partition_offset(&f).is_ok() {

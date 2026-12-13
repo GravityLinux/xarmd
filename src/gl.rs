@@ -9,12 +9,76 @@
 //!   then zero first 4 KiB (0x1000) of old slot + flush.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::File;
+use std::fs::{File, OpenOptions};
 use std::io;
-use std::os::unix::fs::FileExt;
+use std::os::unix::fs::{FileExt, OpenOptionsExt};
+use std::path::Path;
 
 use crate::apfs::PhysicalExtent;
 use crate::crc::crc32_iso_hdlc;
+
+pub const IO_ALIGN: usize = 4096;
+
+/// 4 KiB-aligned single page for `O_DIRECT` block I/O.
+#[repr(C, align(4096))]
+#[derive(Clone, Copy)]
+pub struct AlignedPage(pub [u8; IO_ALIGN]);
+
+const _: () = assert!(
+    std::mem::size_of::<AlignedPage>() == IO_ALIGN
+        && std::mem::align_of::<AlignedPage>() == IO_ALIGN
+);
+
+/// Contiguous heap buffer guaranteed to be 4 KiB-aligned in both pointer and length
+/// for Linux `O_DIRECT` NVMe transfers.
+pub struct AlignedBuf(Vec<AlignedPage>);
+
+impl AlignedBuf {
+    pub fn new_zeroed(byte_len: usize) -> io::Result<Self> {
+        if byte_len == 0 || byte_len % IO_ALIGN != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("O_DIRECT buffer length {byte_len:#x} is not {IO_ALIGN}-byte aligned"),
+            ));
+        }
+        Ok(Self(vec![AlignedPage([0u8; IO_ALIGN]); byte_len / IO_ALIGN]))
+    }
+
+    pub fn as_slice(&self) -> &[u8] {
+        // SAFETY: AlignedPage is #[repr(C, align(4096))] wrapping [u8; 4096] with no padding.
+        unsafe {
+            std::slice::from_raw_parts(self.0.as_ptr() as *const u8, self.0.len() * IO_ALIGN)
+        }
+    }
+
+    pub fn as_mut_slice(&mut self) -> &mut [u8] {
+        // SAFETY: AlignedPage is #[repr(C, align(4096))] wrapping [u8; 4096] with no padding.
+        unsafe {
+            std::slice::from_raw_parts_mut(
+                self.0.as_mut_ptr() as *mut u8,
+                self.0.len() * IO_ALIGN,
+            )
+        }
+    }
+}
+
+/// Open a block device with `O_DIRECT` on Linux so reads/writes bypass the kernel
+/// page cache and read-back verification genuinely reads back from NVMe media.
+pub fn open_block_direct(path: &Path, write: bool) -> io::Result<File> {
+    let mut opts = OpenOptions::new();
+    opts.read(true).write(write);
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        const O_DIRECT: i32 = 0o200000;
+        opts.custom_flags(O_DIRECT);
+    }
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        const O_DIRECT: i32 = 0o40000;
+        opts.custom_flags(O_DIRECT);
+    }
+    opts.open(path)
+}
 
 pub const GL_NUM_SLOTS: usize = 170;
 pub const GL_SLOT_SIZE: usize = 0x9000;
@@ -159,20 +223,50 @@ impl ExtentFileBackend {
 impl BlockBackend for ExtentFileBackend {
     fn read_exact_at(&self, logical_off: u64, buf: &mut [u8]) -> io::Result<()> {
         for (phys_off, buf_off, take) in self.map_chunks(logical_off, buf.len())? {
-            self.file
-                .read_exact_at(&mut buf[buf_off..buf_off + take], phys_off)?;
+            if phys_off % IO_ALIGN as u64 != 0 || take % IO_ALIGN != 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "unaligned O_DIRECT read: phys_off={phys_off:#x} len={take:#x}"
+                    ),
+                ));
+            }
+            let mut aligned = AlignedBuf::new_zeroed(take)?;
+            self.file.read_exact_at(aligned.as_mut_slice(), phys_off)?;
+            buf[buf_off..buf_off + take].copy_from_slice(aligned.as_slice());
         }
         Ok(())
     }
 
     fn write_all_and_flush(&mut self, logical_off: u64, data: &[u8]) -> io::Result<()> {
         for (phys_off, buf_off, take) in self.map_chunks(logical_off, data.len())? {
-            self.file
-                .write_all_at(&data[buf_off..buf_off + take], phys_off)?;
+            if phys_off % IO_ALIGN as u64 != 0 || take % IO_ALIGN != 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "unaligned O_DIRECT write: phys_off={phys_off:#x} len={take:#x}"
+                    ),
+                ));
+            }
+            let mut aligned = AlignedBuf::new_zeroed(take)?;
+            aligned
+                .as_mut_slice()
+                .copy_from_slice(&data[buf_off..buf_off + take]);
+            self.file.write_all_at(aligned.as_slice(), phys_off)?;
         }
         self.file.sync_data()?;
         Ok(())
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreflightReport {
+    pub free_slots: usize,
+    pub next_update_slot: usize,
+    pub next_append_slot: usize,
+    pub next_generation: u64,
+    pub bank0_root_slot: usize,
+    pub bank1_root_slot: usize,
 }
 
 #[derive(Debug, Default)]
@@ -343,6 +437,72 @@ impl<B: BlockBackend> GlStore<B> {
 
     pub fn get_entry(&self, key: RecordKey) -> Option<&RecordEntry> {
         self.records.get(&key)
+    }
+
+    /// Startup dry-run preflight (zero disk writes):
+    /// - Confirms both Bank 0 and Bank 1 roots are loaded with valid payloads.
+    /// - Identifies the next free slot for an existing-key CoW update and for a
+    ///   new-leaf append (enforcing the >= 2 free-slot reserved-spare invariant).
+    /// - Verifies generation counter headroom (`max_generation + 1`).
+    /// - Exercises a read of both target slots through the backend (`O_DIRECT`
+    ///   extent & sector reachability check).
+    pub fn preflight_dry_run(&self) -> Result<PreflightReport, StoreError> {
+        let bank0 = self.records.get(&RecordKey {
+            kind: KIND_BANK0_ROOT,
+            uuid: ZERO_UUID,
+        });
+        let bank1 = self.records.get(&RecordKey {
+            kind: KIND_BANK1_ROOT,
+            uuid: ZERO_UUID,
+        });
+        let (Some(b0), Some(b1)) = (bank0, bank1) else {
+            return Err(StoreError::MissingRoots {
+                has_bank0: bank0.is_some(),
+                has_bank1: bank1.is_some(),
+            });
+        };
+        if b0.payload.is_empty()
+            || b0.payload.len() > GL_MAX_PAYLOAD
+            || b1.payload.is_empty()
+            || b1.payload.len() > GL_MAX_PAYLOAD
+        {
+            return Err(StoreError::PayloadTooLarge);
+        }
+
+        let free_slots = self.occupied_slots.iter().filter(|&&occ| !occ).count();
+        let next_update_slot = self.allocate_slot(false)?;
+        let next_append_slot = self.allocate_slot(true)?;
+        if next_update_slot == b0.slot
+            || next_update_slot == b1.slot
+            || next_append_slot == next_update_slot
+            || self.occupied_slots[next_update_slot]
+            || self.occupied_slots[next_append_slot]
+        {
+            return Err(StoreError::Io(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "preflight slot-allocation invariant violation",
+            )));
+        }
+
+        let next_generation = self.max_generation.checked_add(1).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::Other, "generation counter overflow")
+        })?;
+
+        // Dry-run O_DIRECT read of both prospective target slots.
+        let mut probe = vec![0u8; GL_SLOT_SIZE];
+        self.backend
+            .read_exact_at((next_update_slot * GL_SLOT_SIZE) as u64, &mut probe)?;
+        self.backend
+            .read_exact_at((next_append_slot * GL_SLOT_SIZE) as u64, &mut probe)?;
+
+        Ok(PreflightReport {
+            free_slots,
+            next_update_slot,
+            next_append_slot,
+            next_generation,
+            bank0_root_slot: b0.slot,
+            bank1_root_slot: b1.slot,
+        })
     }
 
     /// Allocate a free slot respecting the reserved spare-slot invariant (spec §2.2):
