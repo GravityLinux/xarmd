@@ -507,7 +507,6 @@ fn map_store_error(err: &StoreError) -> u8 {
         StoreError::ReadOnlyPut { .. }
         | StoreError::ReadOnlyDelete { .. }
         | StoreError::PayloadTooLarge
-        | StoreError::ForeignRecordProtected(_)
         | StoreError::MissingRoots { .. } => STATUS_EINVAL,
     }
 }

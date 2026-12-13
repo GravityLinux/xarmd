@@ -121,7 +121,7 @@ fn main() {
     // 4. Parse all 170 .gl slots, verify CRC-32s, and require both roots.
     let backend = ExtentFileBackend::new(nvme_file, resolved.extents, resolved.file_size);
     let (store, repair) =
-        GlStore::open_and_repair(backend, read_only, true, true).unwrap_or_else(|e| {
+        GlStore::open_and_repair(backend, read_only, true).unwrap_or_else(|e| {
             eprintln!(".gl boot repair / root check failed (failing closed): {e:?}");
             std::process::exit(1);
         });

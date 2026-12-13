@@ -8,7 +8,7 @@
 //! - Copy-on-write slot update: write full 0x9000 new slot + flush + read-back verify,
 //!   then zero first 4 KiB (0x1000) of old slot + flush.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::unix::fs::FileExt;
@@ -123,7 +123,6 @@ pub enum StoreError {
     },
     NoFreeSlot,
     PayloadTooLarge,
-    ForeignRecordProtected(RecordKey),
     VerifyMismatch { slot: usize },
     MissingRoots { has_bank0: bool, has_bank1: bool },
     DirtyDiskState { corrupt: usize, duplicates: usize },
@@ -149,11 +148,6 @@ impl std::fmt::Display for StoreError {
             ),
             StoreError::NoFreeSlot => write!(f, "no free gigalocker slot available"),
             StoreError::PayloadTooLarge => write!(f, "gigalocker payload exceeds slot capacity"),
-            StoreError::ForeignRecordProtected(k) => write!(
-                f,
-                "refusing to modify foreign leaf kind={} uuid={:02x?}",
-                k.kind, k.uuid
-            ),
             StoreError::VerifyMismatch { slot } => {
                 write!(f, "read-back verification mismatch on slot {}", slot)
             }
@@ -437,9 +431,6 @@ fn scan_disk<B: BlockBackend>(backend: &B) -> Result<GlSnapshot, StoreError> {
 pub struct GlStore<B: BlockBackend> {
     backend: B,
     read_only: bool,
-    protect_foreign_leaves: bool,
-    /// Immutable boot-time snapshot of pre-existing `kind=3/4` leaf keys owned by other OSes.
-    foreign_leaves: BTreeSet<RecordKey>,
 }
 
 impl<B: BlockBackend> GlStore<B> {
@@ -449,7 +440,6 @@ impl<B: BlockBackend> GlStore<B> {
     pub fn open_and_repair(
         mut backend: B,
         read_only: bool,
-        protect_foreign_leaves: bool,
         require_both_roots: bool,
     ) -> Result<(Self, BootRepairReport), StoreError> {
         let snap = scan_disk(&backend)?;
@@ -476,13 +466,6 @@ impl<B: BlockBackend> GlStore<B> {
             });
         }
 
-        let foreign_leaves: BTreeSet<RecordKey> = snap
-            .records
-            .keys()
-            .copied()
-            .filter(|k| k.kind == KIND_BANK0_LEAF || k.kind == KIND_BANK1_LEAF)
-            .collect();
-
         let report = BootRepairReport {
             valid_slots: snap.records.len(),
             wiped_corrupt: snap.corrupt_slots,
@@ -490,15 +473,7 @@ impl<B: BlockBackend> GlStore<B> {
             max_generation: snap.max_generation,
         };
 
-        Ok((
-            Self {
-                backend,
-                read_only,
-                protect_foreign_leaves,
-                foreign_leaves,
-            },
-            report,
-        ))
+        Ok((Self { backend, read_only }, report))
     }
 
     pub fn is_read_only(&self) -> bool {
@@ -604,9 +579,6 @@ impl<B: BlockBackend> GlStore<B> {
         if payload.is_empty() || payload.len() > GL_MAX_PAYLOAD {
             return Err(StoreError::PayloadTooLarge);
         }
-        if self.protect_foreign_leaves && self.foreign_leaves.contains(&key) {
-            return Err(StoreError::ForeignRecordProtected(key));
-        }
 
         // Fresh stateless scan of all 170 slots directly from NVMe.
         let snap = scan_disk(&self.backend)?;
@@ -703,9 +675,6 @@ impl<B: BlockBackend> GlStore<B> {
         let Some(existing) = snap.records.get(&key) else {
             return Ok(None);
         };
-        if self.protect_foreign_leaves && self.foreign_leaves.contains(&key) {
-            return Err(StoreError::ForeignRecordProtected(key));
-        }
         if !self.read_only
             && (!snap.corrupt_slots.is_empty() || !snap.duplicate_slots.is_empty())
         {
