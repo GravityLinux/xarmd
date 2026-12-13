@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+[package]
+name = "apple-xarmd"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-2.0-or-later"
+description = "Clean-room Apple SEP xarm / Gigalocker storage daemon for Linux"
+
+[profile.release]
+opt-level = 2
+lto = true
