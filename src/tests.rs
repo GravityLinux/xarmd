@@ -159,6 +159,16 @@ fn test_read_only_mode_blocks_all_writes_and_serves_boot() {
     );
     assert_eq!(r.unwrap().msg.op_or_status, STATUS_EINVAL);
 
+    // 6b. Delete absent UUID in read-only mode -> OK (zero-write no-op, spec §1.3)
+    let absent_uuid = [0x49u8; 16];
+    let (r, _) = disp.handle(make_req(OP_DELETE_UUID, 0x22, 16, 0, 0), &absent_uuid);
+    assert_eq!(r.unwrap().msg.op_or_status, STATUS_OK);
+
+    // 6c. Delete present UUID in read-only mode -> EINVAL and ZERO disk writes
+    let present_uuid = [0xaau8; 16];
+    let (r, _) = disp.handle(make_req(OP_DELETE_UUID, 0x23, 16, 0, 0), &present_uuid);
+    assert_eq!(r.unwrap().msg.op_or_status, STATUS_EINVAL);
+
     // 7. Unknown opcode -> EINVAL
     let (r, _) = disp.handle(make_req(0x14, 0x21, 0, 0, 0), &[]);
     assert_eq!(r.unwrap().msg.op_or_status, STATUS_EINVAL);

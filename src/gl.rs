@@ -430,8 +430,12 @@ impl<B: BlockBackend> GlStore<B> {
         Ok((new_slot, old_slot, new_gen))
     }
 
-    /// Durably erase `key` if present. Deleting an absent key succeeds cleanly (spec §1.3).
+    /// Durably erase `key` if present. Deleting an absent key is a zero-write no-op
+    /// that succeeds cleanly even in `--read-only` mode (spec §1.3).
     pub fn delete(&mut self, key: RecordKey) -> Result<Option<usize>, StoreError> {
+        let Some(existing) = self.records.get(&key) else {
+            return Ok(None);
+        };
         if self.read_only {
             return Err(StoreError::ReadOnly);
         }
@@ -439,9 +443,6 @@ impl<B: BlockBackend> GlStore<B> {
             return Err(StoreError::ForeignRecordProtected(key));
         }
 
-        let Some(existing) = self.records.get(&key) else {
-            return Ok(None);
-        };
         let slot = existing.slot;
         let zeros = [0u8; GL_ERASE_BLOCK_SIZE];
         self.backend
