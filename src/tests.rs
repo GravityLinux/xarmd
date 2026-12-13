@@ -22,6 +22,8 @@ struct MemBackend {
     write_count: usize,
     fail_on_write: Option<usize>,
     torn_on_write: Option<usize>,
+    power_cut: bool,
+    corrupt_readback_offset: Option<usize>,
 }
 
 impl MemBackend {
@@ -31,6 +33,8 @@ impl MemBackend {
             write_count: 0,
             fail_on_write: None,
             torn_on_write: None,
+            power_cut: false,
+            corrupt_readback_offset: None,
         }
     }
 
@@ -40,6 +44,8 @@ impl MemBackend {
             write_count: 0,
             fail_on_write: None,
             torn_on_write: None,
+            power_cut: false,
+            corrupt_readback_offset: None,
         }
     }
 
@@ -65,16 +71,25 @@ impl BlockBackend for MemBackend {
             return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "out of bounds"));
         }
         buf.copy_from_slice(&self.buf[start..end]);
+        if let Some(off) = self.corrupt_readback_offset {
+            if off < buf.len() {
+                buf[off] ^= 0xff;
+            }
+        }
         Ok(())
     }
 
     fn write_all_and_flush(&mut self, logical_off: u64, data: &[u8]) -> io::Result<()> {
+        if self.power_cut {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "power already cut"));
+        }
         self.write_count += 1;
         let start = logical_off as usize;
         if self.torn_on_write == Some(self.write_count) {
             // Simulate power loss halfway through writing a slot (header written, payload truncated).
             let half = (data.len() / 2).min(64);
             self.buf[start..start + half].copy_from_slice(&data[..half]);
+            self.power_cut = true;
             return Err(io::Error::new(io::ErrorKind::Interrupted, "simulated power cut (torn)"));
         }
         if self.fail_on_write == Some(self.write_count) {
@@ -218,6 +233,7 @@ fn test_power_cut_torn_new_slot_preserves_old_version() {
     // Simulate reboot: clear fault injection and run boot repair.
     let mut disk = disp.store.into_backend();
     disk.torn_on_write = None;
+    disk.power_cut = false;
     let (reopened, repair) = GlStore::open_and_repair(disk, false, true, true).unwrap();
     assert_eq!(repair.wiped_corrupt.len(), 1);
     assert!(!reopened.is_read_only());
@@ -256,6 +272,8 @@ fn test_power_cut_before_old_slot_erase_recovers_higher_gen() {
         new_root,
     );
     assert_eq!(r.unwrap().msg.op_or_status, STATUS_EIO);
+    // Must latch fail-closed after Step 3 erase failure so new_slot is never overwritten.
+    assert!(disp.store.is_read_only());
 
     // Simulate reboot: both old (gen 10) and new (gen 12) valid slots are on disk.
     let mut disk = disp.store.into_backend();
@@ -503,4 +521,50 @@ fn test_aligned_buf_and_preflight_dry_run() {
         store_full.preflight_dry_run(),
         Err(StoreError::NoFreeSlot)
     ));
+}
+
+#[test]
+fn test_verify_mismatch_rolls_back_and_latches_fail_closed() {
+    let mut disk = seeded_backend();
+    // Corrupt the last padding byte on read-back (outside CRC-32 payload range!),
+    // testing the nastiest case where failing to roll back would leave a valid-CRC gen+1 slot.
+    disk.corrupt_readback_offset = Some(GL_SLOT_SIZE - 1);
+    let (store, _) = GlStore::open_and_repair(disk, false, true, true).unwrap();
+    let mut disp = XarmDispatcher::new(store, None, true);
+
+    let new_root = b"bank0-root-v12-corrupt-readback";
+    let crc = crc16_ccitt_false(new_root);
+    let (r, _) = disp.handle(
+        make_req(OP_WRITE_ROOT, 0x50, new_root.len() as u16, 0, crc),
+        new_root,
+    );
+    // 1. Must NACK SEP with EIO and engage fail-closed read-only latch.
+    assert_eq!(r.unwrap().msg.op_or_status, STATUS_EIO);
+    assert!(disp.store.is_read_only());
+
+    // 2. Subsequent write attempts in this boot MUST fail closed with zero extra writes.
+    let (r2, _) = disp.handle(
+        make_req(OP_WRITE_ROOT, 0x51, new_root.len() as u16, 0, crc),
+        new_root,
+    );
+    assert_eq!(r2.unwrap().msg.op_or_status, STATUS_EINVAL);
+
+    // 3. Verify disk state: slot 0 (new_slot) was rolled back (first 4 KiB zeroed) and
+    //    slot 1 (old_slot) remains intact on reboot with gen=10 and zero corrupt slots.
+    let mut disk = disp.store.into_backend();
+    assert_eq!(disk.write_count, 2); // write #1 = new_slot, write #2 = rollback zero of new_slot
+    assert_eq!(&disk.buf[..0x1000], &[0u8; 0x1000]);
+
+    disk.corrupt_readback_offset = None;
+    let (reopened, repair) = GlStore::open_and_repair(disk, true, true, true).unwrap();
+    assert!(repair.wiped_corrupt.is_empty());
+    assert!(repair.wiped_duplicates.is_empty());
+    assert_eq!(
+        reopened.get(RecordKey {
+            kind: KIND_BANK0_ROOT,
+            uuid: ZERO_UUID
+        }),
+        Some(&b"bank0-root-v10"[..])
+    );
+    assert_eq!(reopened.max_generation(), 11);
 }

@@ -11,7 +11,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions};
 use std::io;
-use std::os::unix::fs::{FileExt, OpenOptionsExt};
+use std::os::unix::fs::FileExt;
+#[cfg(target_os = "linux")]
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
 use crate::apfs::PhysicalExtent;
@@ -559,20 +561,46 @@ impl<B: BlockBackend> GlStore<B> {
 
         let new_off = (new_slot * GL_SLOT_SIZE) as u64;
         // Step 1: Write complete 0x9000-byte new slot and flush durably.
-        self.backend.write_all_and_flush(new_off, &slot_buf)?;
+        if let Err(err) = self.backend.write_all_and_flush(new_off, &slot_buf) {
+            // Best-effort rollback of new_slot and latch fail-closed for the rest of this boot.
+            let zeros = [0u8; GL_ERASE_BLOCK_SIZE];
+            let _ = self.backend.write_all_and_flush(new_off, &zeros);
+            self.read_only = true;
+            return Err(StoreError::Io(err));
+        }
 
         // Step 2: Read-back verify the flushed new slot before touching the old slot.
         let mut verify_buf = vec![0u8; GL_SLOT_SIZE];
-        self.backend.read_exact_at(new_off, &mut verify_buf)?;
+        if let Err(err) = self.backend.read_exact_at(new_off, &mut verify_buf) {
+            let zeros = [0u8; GL_ERASE_BLOCK_SIZE];
+            let _ = self.backend.write_all_and_flush(new_off, &zeros);
+            self.read_only = true;
+            return Err(StoreError::Io(err));
+        }
         if verify_buf != slot_buf {
+            // Roll back new_slot so stale/corrupt/higher-gen data cannot linger on disk,
+            // and latch fail-closed because O_DIRECT read-back disagreed with flushed data.
+            let zeros = [0u8; GL_ERASE_BLOCK_SIZE];
+            let _ = self.backend.write_all_and_flush(new_off, &zeros);
+            self.read_only = true;
             return Err(StoreError::VerifyMismatch { slot: new_slot });
         }
 
         // Step 3: Erase first 4 KiB (0x1000) of the old slot and flush durably.
         if let Some(old) = old_slot {
             let zeros = [0u8; GL_ERASE_BLOCK_SIZE];
-            self.backend
-                .write_all_and_flush((old * GL_SLOT_SIZE) as u64, &zeros)?;
+            if let Err(err) = self
+                .backend
+                .write_all_and_flush((old * GL_SLOT_SIZE) as u64, &zeros)
+            {
+                // new_slot is already durable & verified on disk (gen = new_gen).
+                // Reserve it in memory so it can never be overwritten this boot, and
+                // latch fail-closed; next boot's repair keeps new_slot and wipes old_slot.
+                self.occupied_slots[new_slot] = true;
+                self.max_generation = new_gen;
+                self.read_only = true;
+                return Err(StoreError::Io(err));
+            }
             self.occupied_slots[old] = false;
         }
 
