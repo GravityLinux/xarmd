@@ -14,6 +14,8 @@ use std::io;
 use std::os::unix::fs::FileExt;
 #[cfg(target_os = "linux")]
 use std::os::unix::fs::OpenOptionsExt;
+#[cfg(target_os = "linux")]
+use std::os::unix::io::AsRawFd;
 use std::path::Path;
 
 use crate::apfs::PhysicalExtent;
@@ -244,6 +246,98 @@ impl ExtentFileBackend {
     }
 }
 
+/// Linux `drivers/nvme/host/apple.c` defers `REQ_OP_FLUSH` (`fdatasync`/`fsync`)
+/// for `flush_interval` (default 1000 ms) and immediately reports `BLK_STS_OK`.
+/// Issue a direct `NVME_IOCTL_IO_CMD` passthrough `nvme_cmd_flush` (opcode 0x00),
+/// which submits `REQ_OP_DRV_OUT` and bypasses the deferred-flush throttle so
+/// the ANS2 controller commits volatile write cache before we ACK the SEP.
+///
+/// On non-NVMe files (e.g. regular disk images in tests), `NVME_IOCTL_ID`
+/// returns `ENOTTY` and we rely on `sync_data()`.
+#[cfg(target_os = "linux")]
+fn nvme_hard_flush(file: &File) -> io::Result<()> {
+    #[repr(C)]
+    struct NvmePassthruCmd {
+        opcode: u8,
+        flags: u8,
+        rsvd1: u16,
+        nsid: u32,
+        cdw2: u32,
+        cdw3: u32,
+        metadata: u64,
+        addr: u64,
+        metadata_len: u32,
+        data_len: u32,
+        cdw10: u32,
+        cdw11: u32,
+        cdw12: u32,
+        cdw13: u32,
+        cdw14: u32,
+        cdw15: u32,
+        timeout_ms: u32,
+        result: u32,
+    }
+    const _: () = assert!(std::mem::size_of::<NvmePassthruCmd>() == 72);
+
+    // _IO('N', 0x40) and _IOWR('N', 0x43, struct nvme_passthru_cmd)
+    const NVME_IOCTL_ID: std::ffi::c_ulong = 0x0000_4e40;
+    const NVME_IOCTL_IO_CMD: std::ffi::c_ulong = 0xc048_4e43;
+    const NVME_CMD_FLUSH: u8 = 0x00;
+    const ENOTTY: i32 = 25;
+
+    extern "C" {
+        fn ioctl(fd: i32, request: std::ffi::c_ulong, ...) -> i32;
+    }
+
+    let fd = file.as_raw_fd();
+    let nsid = unsafe { ioctl(fd, NVME_IOCTL_ID) };
+    if nsid < 0 {
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() == Some(ENOTTY) {
+            return Ok(());
+        }
+        return Err(err);
+    }
+
+    let mut cmd = NvmePassthruCmd {
+        opcode: NVME_CMD_FLUSH,
+        flags: 0,
+        rsvd1: 0,
+        nsid: nsid as u32,
+        cdw2: 0,
+        cdw3: 0,
+        metadata: 0,
+        addr: 0,
+        metadata_len: 0,
+        data_len: 0,
+        cdw10: 0,
+        cdw11: 0,
+        cdw12: 0,
+        cdw13: 0,
+        cdw14: 0,
+        cdw15: 0,
+        timeout_ms: 30_000,
+        result: 0,
+    };
+
+    let ret = unsafe { ioctl(fd, NVME_IOCTL_IO_CMD, &mut cmd as *mut NvmePassthruCmd) };
+    if ret < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if ret > 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::Other,
+            format!("NVMe hardware FLUSH failed with controller status {ret:#x}"),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn nvme_hard_flush(_file: &File) -> io::Result<()> {
+    Ok(())
+}
+
 impl BlockBackend for ExtentFileBackend {
     fn read_exact_at(&self, logical_off: u64, buf: &mut [u8]) -> io::Result<()> {
         for (phys_off, buf_off, take) in self.map_chunks(logical_off, buf.len())? {
@@ -279,6 +373,7 @@ impl BlockBackend for ExtentFileBackend {
             self.file.write_all_at(aligned.as_slice(), phys_off)?;
         }
         self.file.sync_data()?;
+        nvme_hard_flush(&self.file)?;
         Ok(())
     }
 }
