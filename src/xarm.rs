@@ -503,6 +503,7 @@ fn map_store_error(err: &StoreError) -> u8 {
         StoreError::Io(_)
         | StoreError::NoFreeSlot
         | StoreError::VerifyMismatch { .. }
+        | StoreError::UnknownValidRecord { .. }
         | StoreError::DirtyDiskState { .. } => STATUS_EIO,
         StoreError::ReadOnlyPut { .. }
         | StoreError::ReadOnlyDelete { .. }

@@ -432,15 +432,33 @@ fn test_real_rid1_gigalocker_copy_if_present() {
 }
 
 #[test]
-fn test_missing_root_fails_closed() {
+fn test_missing_root_fails_closed_without_writing() {
     let mut b = MemBackend::new_empty();
     b.seed_slot(0, KIND_BANK1_ROOT, ZERO_UUID, 1, b"only-bank1");
-    let res = GlStore::open_and_repair(b, true, true);
+    b.buf[3 * GL_SLOT_SIZE..3 * GL_SLOT_SIZE + 64].fill(0x5a);
+    b.fail_on_write = Some(1);
+    let res = GlStore::open_and_repair(b, false, true);
     assert!(matches!(
         res,
         Err(StoreError::MissingRoots {
             has_bank0: false,
             has_bank1: true
+        })
+    ));
+}
+
+#[test]
+fn test_unrecognized_valid_crc_record_fails_closed_without_writing() {
+    let mut b = seeded_backend();
+    b.seed_slot(10, 9, [0x11; 16], 50, b"future-sep-record");
+    b.fail_on_write = Some(1);
+    let res = GlStore::open_and_repair(b, false, true);
+    assert!(matches!(
+        res,
+        Err(StoreError::UnknownValidRecord {
+            slot: 10,
+            flag: 0,
+            kind: 9
         })
     ));
 }

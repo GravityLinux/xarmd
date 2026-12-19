@@ -127,6 +127,7 @@ pub enum StoreError {
     PayloadTooLarge,
     VerifyMismatch { slot: usize },
     MissingRoots { has_bank0: bool, has_bank1: bool },
+    UnknownValidRecord { slot: usize, flag: u8, kind: u8 },
     DirtyDiskState { corrupt: usize, duplicates: usize },
     Io(io::Error),
 }
@@ -160,6 +161,10 @@ impl std::fmt::Display for StoreError {
                 f,
                 "missing required root record(s): bank0={} bank1={}",
                 has_bank0, has_bank1
+            ),
+            StoreError::UnknownValidRecord { slot, flag, kind } => write!(
+                f,
+                "refusing to touch unrecognized valid-CRC record at slot {slot} (flag={flag:#x} kind={kind:#x})"
             ),
             StoreError::DirtyDiskState { corrupt, duplicates } => write!(
                 f,
@@ -405,6 +410,7 @@ struct GlSnapshot {
     max_generation: u64,
     corrupt_slots: Vec<usize>,
     duplicate_slots: Vec<usize>,
+    unknown_valid_slots: Vec<(usize, u8, u8)>,
 }
 
 impl GlSnapshot {
@@ -436,6 +442,7 @@ fn scan_disk<B: BlockBackend>(backend: &B) -> Result<GlSnapshot, StoreError> {
     let mut max_gen = 0u64;
     let mut corrupt_slots = Vec::new();
     let mut duplicate_slots = Vec::new();
+    let mut unknown_valid_slots = Vec::new();
     let mut slot_buf = vec![0u8; GL_SLOT_SIZE];
 
     for idx in 0..GL_NUM_SLOTS {
@@ -475,8 +482,12 @@ fn scan_disk<B: BlockBackend>(backend: &B) -> Result<GlSnapshot, StoreError> {
         let crc_ok = valid_len
             && crc32_iso_hdlc(&slot_buf[GL_HEADER_SIZE..GL_HEADER_SIZE + length]) == stored_crc;
 
-        if flag != 0 || !valid_kind || !valid_uuid || !valid_len || !crc_ok {
+        if !valid_len || !crc_ok {
             corrupt_slots.push(idx);
+            continue;
+        }
+        if flag != 0 || !valid_kind || !valid_uuid {
+            unknown_valid_slots.push((idx, flag, kind));
             continue;
         }
 
@@ -518,6 +529,7 @@ fn scan_disk<B: BlockBackend>(backend: &B) -> Result<GlSnapshot, StoreError> {
         max_generation: max_gen,
         corrupt_slots,
         duplicate_slots,
+        unknown_valid_slots,
     })
 }
 
@@ -539,13 +551,6 @@ impl<B: BlockBackend> GlStore<B> {
     ) -> Result<(Self, BootRepairReport), StoreError> {
         let snap = scan_disk(&backend)?;
 
-        if !read_only {
-            let zeros = [0u8; GL_ERASE_BLOCK_SIZE];
-            for &slot in snap.corrupt_slots.iter().chain(snap.duplicate_slots.iter()) {
-                backend.write_all_and_flush((slot * GL_SLOT_SIZE) as u64, &zeros)?;
-            }
-        }
-
         let has_bank0 = snap.records.contains_key(&RecordKey {
             kind: KIND_BANK0_ROOT,
             uuid: ZERO_UUID,
@@ -559,6 +564,17 @@ impl<B: BlockBackend> GlStore<B> {
                 has_bank0,
                 has_bank1,
             });
+        }
+
+        if let Some(&(slot, flag, kind)) = snap.unknown_valid_slots.first() {
+            return Err(StoreError::UnknownValidRecord { slot, flag, kind });
+        }
+
+        if !read_only {
+            let zeros = [0u8; GL_ERASE_BLOCK_SIZE];
+            for &slot in snap.corrupt_slots.iter().chain(snap.duplicate_slots.iter()) {
+                backend.write_all_and_flush((slot * GL_SLOT_SIZE) as u64, &zeros)?;
+            }
         }
 
         let report = BootRepairReport {
@@ -677,14 +693,18 @@ impl<B: BlockBackend> GlStore<B> {
 
         // Fresh stateless scan of all 170 slots directly from NVMe.
         let snap = scan_disk(&self.backend)?;
-        if !self.read_only
-            && (!snap.corrupt_slots.is_empty() || !snap.duplicate_slots.is_empty())
-        {
-            self.read_only = true;
-            return Err(StoreError::DirtyDiskState {
-                corrupt: snap.corrupt_slots.len(),
-                duplicates: snap.duplicate_slots.len(),
-            });
+        if !self.read_only {
+            if let Some(&(slot, flag, kind)) = snap.unknown_valid_slots.first() {
+                self.read_only = true;
+                return Err(StoreError::UnknownValidRecord { slot, flag, kind });
+            }
+            if !snap.corrupt_slots.is_empty() || !snap.duplicate_slots.is_empty() {
+                self.read_only = true;
+                return Err(StoreError::DirtyDiskState {
+                    corrupt: snap.corrupt_slots.len(),
+                    duplicates: snap.duplicate_slots.len(),
+                });
+            }
         }
 
         let old_slot = snap.records.get(&key).map(|e| e.slot);
@@ -770,14 +790,18 @@ impl<B: BlockBackend> GlStore<B> {
         let Some(existing) = snap.records.get(&key) else {
             return Ok(None);
         };
-        if !self.read_only
-            && (!snap.corrupt_slots.is_empty() || !snap.duplicate_slots.is_empty())
-        {
-            self.read_only = true;
-            return Err(StoreError::DirtyDiskState {
-                corrupt: snap.corrupt_slots.len(),
-                duplicates: snap.duplicate_slots.len(),
-            });
+        if !self.read_only {
+            if let Some(&(slot, flag, kind)) = snap.unknown_valid_slots.first() {
+                self.read_only = true;
+                return Err(StoreError::UnknownValidRecord { slot, flag, kind });
+            }
+            if !snap.corrupt_slots.is_empty() || !snap.duplicate_slots.is_empty() {
+                self.read_only = true;
+                return Err(StoreError::DirtyDiskState {
+                    corrupt: snap.corrupt_slots.len(),
+                    duplicates: snap.duplicate_slots.len(),
+                });
+            }
         }
 
         let slot = existing.slot;
