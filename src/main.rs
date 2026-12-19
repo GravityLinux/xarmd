@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::apfs::{discover_isc_block_device, resolve_gigalocker_extents};
-use crate::gl::{open_block_direct, ExtentFileBackend, GlStore};
+use crate::gl::{lock_exclusive_nonblocking, open_block_direct, ExtentFileBackend, GlStore};
 use crate::xarm::{parse_uuid_str, XarmDispatcher, XarmMsg, MAX_OOL_FRAME};
 
 const OS_UUID_DT_PATH: &str = "/sys/firmware/devicetree/base/chosen/apple,apfs-preboot-uuid";
@@ -94,6 +94,13 @@ fn main() {
 
     let nvme_file = open_block_direct(&nvme_path, true).unwrap_or_else(|e| {
         eprintln!("failed to open {} with O_DIRECT: {e}", nvme_path.display());
+        std::process::exit(1);
+    });
+    lock_exclusive_nonblocking(&nvme_file).unwrap_or_else(|e| {
+        eprintln!(
+            "failed to acquire exclusive flock on {} (another apple-xarmd instance running?): {e}",
+            nvme_path.display()
+        );
         std::process::exit(1);
     });
 

@@ -14,7 +14,6 @@ use std::io;
 use std::os::unix::fs::FileExt;
 #[cfg(target_os = "linux")]
 use std::os::unix::fs::OpenOptionsExt;
-#[cfg(target_os = "linux")]
 use std::os::unix::io::AsRawFd;
 use std::path::Path;
 
@@ -64,6 +63,21 @@ impl AlignedBuf {
             )
         }
     }
+}
+
+/// Acquire a non-blocking exclusive `flock(2)` on `file` so a second daemon
+/// instance fails immediately before scanning or repairing `.gl` slots.
+pub fn lock_exclusive_nonblocking(file: &File) -> io::Result<()> {
+    const LOCK_EX: i32 = 2;
+    const LOCK_NB: i32 = 4;
+    extern "C" {
+        fn flock(fd: i32, operation: i32) -> i32;
+    }
+    let ret = unsafe { flock(file.as_raw_fd(), LOCK_EX | LOCK_NB) };
+    if ret != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 /// Open a block device with `O_DIRECT` on Linux so reads/writes bypass the kernel
