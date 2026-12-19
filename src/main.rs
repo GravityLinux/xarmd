@@ -190,6 +190,13 @@ fn main() {
                 log_line(&format!("rpmsg write error: {e}; exiting"));
                 std::process::exit(1);
             }
+            if let Some(old_slot) = reply.post_ack_erase_slot {
+                if let Err(e) = disp.store.erase_superseded_slot(old_slot) {
+                    log_line(&format!(
+                        "post-ACK erase of superseded slot {old_slot} failed (latched fail-closed): {e}"
+                    ));
+                }
+            }
         }
     }
 }

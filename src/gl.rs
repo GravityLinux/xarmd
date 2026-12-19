@@ -726,16 +726,24 @@ impl<B: BlockBackend> GlStore<B> {
         if let Err(err) = self.backend.write_all_and_flush(new_off, &slot_buf) {
             // Best-effort rollback of new_slot and latch fail-closed for the rest of this boot.
             let zeros = [0u8; GL_ERASE_BLOCK_SIZE];
-            let _ = self.backend.write_all_and_flush(new_off, &zeros);
+            if let Err(rb_err) = self.backend.write_all_and_flush(new_off, &zeros) {
+                eprintln!(
+                    "[xarmd] CRITICAL: rollback erase of slot {new_slot} after write failure also failed: {rb_err}"
+                );
+            }
             self.fault_latched = true;
             return Err(StoreError::Io(err));
         }
 
-        // Step 2: Read-back verify the flushed new slot before touching the old slot.
+        // Step 2: Read-back verify the flushed new slot before ACKing SEP.
         let mut verify_buf = vec![0u8; GL_SLOT_SIZE];
         if let Err(err) = self.backend.read_exact_at(new_off, &mut verify_buf) {
             let zeros = [0u8; GL_ERASE_BLOCK_SIZE];
-            let _ = self.backend.write_all_and_flush(new_off, &zeros);
+            if let Err(rb_err) = self.backend.write_all_and_flush(new_off, &zeros) {
+                eprintln!(
+                    "[xarmd] CRITICAL: rollback erase of slot {new_slot} after read-back failure also failed: {rb_err}"
+                );
+            }
             self.fault_latched = true;
             return Err(StoreError::Io(err));
         }
@@ -743,26 +751,34 @@ impl<B: BlockBackend> GlStore<B> {
             // Roll back new_slot so stale/corrupt/higher-gen data cannot linger on disk,
             // and latch fail-closed because O_DIRECT read-back disagreed with flushed data.
             let zeros = [0u8; GL_ERASE_BLOCK_SIZE];
-            let _ = self.backend.write_all_and_flush(new_off, &zeros);
+            if let Err(rb_err) = self.backend.write_all_and_flush(new_off, &zeros) {
+                eprintln!(
+                    "[xarmd] CRITICAL: rollback erase of slot {new_slot} after verify mismatch also failed: {rb_err}"
+                );
+            }
             self.fault_latched = true;
             return Err(StoreError::VerifyMismatch { slot: new_slot });
         }
 
-        // Step 3: Erase first 4 KiB (0x1000) of the old slot and flush durably.
-        if let Some(old) = old_slot {
-            let zeros = [0u8; GL_ERASE_BLOCK_SIZE];
-            if let Err(err) = self
-                .backend
-                .write_all_and_flush((old * GL_SLOT_SIZE) as u64, &zeros)
-            {
-                // new_slot is already durable & verified on disk (gen = new_gen).
-                // Latch fail-closed; next boot's repair keeps new_slot and wipes old_slot.
-                self.fault_latched = true;
-                return Err(StoreError::Io(err));
-            }
-        }
-
+        // Transaction is now durably committed on NAND (gen = new_gen).
+        // Caller ACKs SEP first, then calls erase_superseded_slot(old_slot) to reclaim it.
         Ok((new_slot, old_slot, new_gen))
+    }
+
+    /// Step 3 (post-ACK): zero the first 4 KiB of a superseded `old_slot` and flush durably.
+    /// Called *after* `STATUS_OK` has already been sent to the SEP. If this erase fails,
+    /// latch fail-closed for the rest of this boot; the higher-generation `new_slot` is
+    /// already committed and next boot's repair will finish erasing `old_slot`.
+    pub fn erase_superseded_slot(&mut self, old_slot: usize) -> io::Result<()> {
+        let zeros = [0u8; GL_ERASE_BLOCK_SIZE];
+        if let Err(err) = self
+            .backend
+            .write_all_and_flush((old_slot * GL_SLOT_SIZE) as u64, &zeros)
+        {
+            self.fault_latched = true;
+            return Err(err);
+        }
+        Ok(())
     }
 
     /// Durably erase `key` if present, scanning fresh from disk (completely stateless).

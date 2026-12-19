@@ -93,9 +93,19 @@ impl XarmMsg {
 pub struct XarmReply {
     pub msg: XarmMsg,
     pub ool_in: Vec<u8>,
+    /// Superseded old slot to zero *after* this `STATUS_OK` reply is sent to SEP.
+    pub post_ack_erase_slot: Option<usize>,
 }
 
 impl XarmReply {
+    pub fn new(msg: XarmMsg, ool_in: Vec<u8>) -> Self {
+        Self {
+            msg,
+            ool_in,
+            post_ack_erase_slot: None,
+        }
+    }
+
     pub fn to_rpmsg_frame(&self) -> Vec<u8> {
         let mut frame = Vec::with_capacity(8 + self.ool_in.len());
         frame.extend_from_slice(&self.msg.to_u64().to_le_bytes());
@@ -133,10 +143,7 @@ impl<B: BlockBackend> XarmDispatcher<B> {
                 } else {
                     0
                 };
-                let reply = XarmReply {
-                    msg: req.reply(STATUS_OK, 0, flag),
-                    ool_in: Vec::new(),
-                };
+                let reply = XarmReply::new(req.reply(STATUS_OK, 0, flag), Vec::new());
                 (
                     Some(reply),
                     format!("READY_QUERY -> OK (protected_data_access={flag})"),
@@ -146,20 +153,14 @@ impl<B: BlockBackend> XarmDispatcher<B> {
             OP_GET_OS_UUID => match self.os_uuid {
                 Some(u) if u != ZERO_UUID => {
                     // Per spec §1.3: echo request length (0) in bytes 3..4; do NOT set length=16.
-                    let reply = XarmReply {
-                        msg: req.reply(STATUS_OK, req.length, 0),
-                        ool_in: u.to_vec(),
-                    };
+                    let reply = XarmReply::new(req.reply(STATUS_OK, req.length, 0), u.to_vec());
                     (
                         Some(reply),
                         format!("GET_OS_UUID -> OK ({})", format_hex(&u)),
                     )
                 }
                 _ => {
-                    let reply = XarmReply {
-                        msg: req.reply(STATUS_ENOENT, 0, 0),
-                        ool_in: Vec::new(),
-                    };
+                    let reply = XarmReply::new(req.reply(STATUS_ENOENT, 0, 0), Vec::new());
                     (Some(reply), "GET_OS_UUID -> ENOENT".to_string())
                 }
             },
@@ -179,10 +180,7 @@ impl<B: BlockBackend> XarmDispatcher<B> {
                     Ok(Some(payload)) => {
                         if payload.len() > MAX_ROOT_PAYLOAD {
                             return (
-                                Some(XarmReply {
-                                    msg: req.reply(STATUS_EIO, 0, bank),
-                                    ool_in: Vec::new(),
-                                }),
+                                Some(XarmReply::new(req.reply(STATUS_EIO, 0, bank), Vec::new())),
                                 format!(
                                     "READ_ROOT bank={bank} -> EIO (oversized {})",
                                     payload.len()
@@ -192,10 +190,7 @@ impl<B: BlockBackend> XarmDispatcher<B> {
                         ool_in.extend_from_slice(&payload);
                         let total = ool_in.len() as u16;
                         (
-                            Some(XarmReply {
-                                msg: req.reply(STATUS_OK, total, bank),
-                                ool_in,
-                            }),
+                            Some(XarmReply::new(req.reply(STATUS_OK, total, bank), ool_in)),
                             format!(
                                 "READ_ROOT bank={bank} -> HIT ({total} B = 17 + {} B)",
                                 payload.len()
@@ -205,20 +200,14 @@ impl<B: BlockBackend> XarmDispatcher<B> {
                     Ok(None) => {
                         // Per spec §1.3: on miss return status=0, length=17 with 17 zero bytes.
                         (
-                            Some(XarmReply {
-                                msg: req.reply(STATUS_OK, ROOT_PREFIX_LEN as u16, bank),
-                                ool_in,
-                            }),
+                            Some(XarmReply::new(req.reply(STATUS_OK, ROOT_PREFIX_LEN as u16, bank), ool_in)),
                             format!("READ_ROOT bank={bank} -> MISS (17 zero bytes)"),
                         )
                     }
                     Err(err) => {
                         let st = map_store_error(&err);
                         (
-                            Some(XarmReply {
-                                msg: req.reply(st, 0, bank),
-                                ool_in: Vec::new(),
-                            }),
+                            Some(XarmReply::new(req.reply(st, 0, bank), Vec::new())),
                             format!("READ_ROOT bank={bank} -> ERR {st:#04x} ({err})"),
                         )
                     }
@@ -228,10 +217,7 @@ impl<B: BlockBackend> XarmDispatcher<B> {
             OP_WRITE_ROOT => {
                 if len == 0 || len > MAX_ROOT_PAYLOAD || (len >> 4) >= 0x7ff || len > ool_out.len() {
                     return (
-                        Some(XarmReply {
-                            msg: req.reply(STATUS_EINVAL, 0, bank),
-                            ool_in: Vec::new(),
-                        }),
+                        Some(XarmReply::new(req.reply(STATUS_EINVAL, 0, bank), Vec::new())),
                         format!("WRITE_ROOT bank={bank} len={len} -> EINVAL (bad length)"),
                     );
                 }
@@ -239,10 +225,7 @@ impl<B: BlockBackend> XarmDispatcher<B> {
                 let calc_crc = crc16_ccitt_false(payload);
                 if calc_crc != req.crc16_or_extra {
                     return (
-                        Some(XarmReply {
-                            msg: req.reply(STATUS_EINVAL, 0, bank),
-                            ool_in: Vec::new(),
-                        }),
+                        Some(XarmReply::new(req.reply(STATUS_EINVAL, 0, bank), Vec::new())),
                         format!(
                             "WRITE_ROOT bank={bank} len={len} -> EINVAL (CRC16 mismatch wire={:#06x} calc={:#06x})",
                             req.crc16_or_extra, calc_crc
@@ -263,6 +246,7 @@ impl<B: BlockBackend> XarmDispatcher<B> {
                         Some(XarmReply {
                             msg: req.reply(STATUS_OK, 0, bank),
                             ool_in: Vec::new(),
+                            post_ack_erase_slot: old_slot,
                         }),
                         format!(
                             "WRITE_ROOT bank={bank} len={len} -> OK (slot {old_slot:?} -> {new_slot}, gen={gen})"
@@ -271,10 +255,7 @@ impl<B: BlockBackend> XarmDispatcher<B> {
                     Err(err) => {
                         let st = map_store_error(&err);
                         (
-                            Some(XarmReply {
-                                msg: req.reply(st, 0, bank),
-                                ool_in: Vec::new(),
-                            }),
+                            Some(XarmReply::new(req.reply(st, 0, bank), Vec::new())),
                             format!("WRITE_ROOT bank={bank} len={len} -> ERR {st:#04x} ({err})"),
                         )
                     }
@@ -284,10 +265,7 @@ impl<B: BlockBackend> XarmDispatcher<B> {
             OP_READ_UUID => {
                 if len != 16 || ool_out.len() < 16 {
                     return (
-                        Some(XarmReply {
-                            msg: req.reply(STATUS_EINVAL, 0, bank),
-                            ool_in: Vec::new(),
-                        }),
+                        Some(XarmReply::new(req.reply(STATUS_EINVAL, 0, bank), Vec::new())),
                         format!("READ_UUID bank={bank} len={len} -> EINVAL"),
                     );
                 }
@@ -303,10 +281,7 @@ impl<B: BlockBackend> XarmDispatcher<B> {
                     Ok(Some(payload)) => {
                         if payload.len() > MAX_LEAF_PAYLOAD {
                             return (
-                                Some(XarmReply {
-                                    msg: req.reply(STATUS_EIO, 0, bank),
-                                    ool_in: Vec::new(),
-                                }),
+                                Some(XarmReply::new(req.reply(STATUS_EIO, 0, bank), Vec::new())),
                                 format!(
                                     "READ_UUID bank={bank} {} -> EIO (oversized)",
                                     format_hex(&uuid)
@@ -315,10 +290,7 @@ impl<B: BlockBackend> XarmDispatcher<B> {
                         }
                         let plen = payload.len() as u16;
                         (
-                            Some(XarmReply {
-                                msg: req.reply(STATUS_OK, plen, bank),
-                                ool_in: payload,
-                            }),
+                            Some(XarmReply::new(req.reply(STATUS_OK, plen, bank), payload)),
                             format!(
                                 "READ_UUID bank={bank} {} -> HIT ({plen} B)",
                                 format_hex(&uuid)
@@ -326,19 +298,13 @@ impl<B: BlockBackend> XarmDispatcher<B> {
                         )
                     }
                     Ok(None) => (
-                        Some(XarmReply {
-                            msg: req.reply(STATUS_OK, 0, bank),
-                            ool_in: Vec::new(),
-                        }),
+                        Some(XarmReply::new(req.reply(STATUS_OK, 0, bank), Vec::new())),
                         format!("READ_UUID bank={bank} {} -> MISS (0 B)", format_hex(&uuid)),
                     ),
                     Err(err) => {
                         let st = map_store_error(&err);
                         (
-                            Some(XarmReply {
-                                msg: req.reply(st, 0, bank),
-                                ool_in: Vec::new(),
-                            }),
+                            Some(XarmReply::new(req.reply(st, 0, bank), Vec::new())),
                             format!(
                                 "READ_UUID bank={bank} {} -> ERR {st:#04x} ({err})",
                                 format_hex(&uuid)
@@ -351,10 +317,7 @@ impl<B: BlockBackend> XarmDispatcher<B> {
             OP_WRITE_UUID => {
                 if len <= 16 || len > MAX_OOL_FRAME || len > ool_out.len() {
                     return (
-                        Some(XarmReply {
-                            msg: req.reply(STATUS_EINVAL, 0, bank),
-                            ool_in: Vec::new(),
-                        }),
+                        Some(XarmReply::new(req.reply(STATUS_EINVAL, 0, bank), Vec::new())),
                         format!("WRITE_UUID bank={bank} len={len} -> EINVAL (bad length)"),
                     );
                 }
@@ -362,10 +325,7 @@ impl<B: BlockBackend> XarmDispatcher<B> {
                 let calc_crc = crc16_ccitt_false(wire_slice);
                 if calc_crc != req.crc16_or_extra {
                     return (
-                        Some(XarmReply {
-                            msg: req.reply(STATUS_EINVAL, 0, bank),
-                            ool_in: Vec::new(),
-                        }),
+                        Some(XarmReply::new(req.reply(STATUS_EINVAL, 0, bank), Vec::new())),
                         format!(
                             "WRITE_UUID bank={bank} len={len} -> EINVAL (CRC16 mismatch wire={:#06x} calc={:#06x})",
                             req.crc16_or_extra, calc_crc
@@ -376,10 +336,7 @@ impl<B: BlockBackend> XarmDispatcher<B> {
                 uuid.copy_from_slice(&wire_slice[..16]);
                 if uuid == ZERO_UUID {
                     return (
-                        Some(XarmReply {
-                            msg: req.reply(STATUS_EINVAL, 0, bank),
-                            ool_in: Vec::new(),
-                        }),
+                        Some(XarmReply::new(req.reply(STATUS_EINVAL, 0, bank), Vec::new())),
                         format!("WRITE_UUID bank={bank} -> EINVAL (zero UUID)"),
                     );
                 }
@@ -395,6 +352,7 @@ impl<B: BlockBackend> XarmDispatcher<B> {
                         Some(XarmReply {
                             msg: req.reply(STATUS_OK, 0, bank),
                             ool_in: Vec::new(),
+                            post_ack_erase_slot: old_slot,
                         }),
                         format!(
                             "WRITE_UUID bank={bank} {} payload={} B -> OK (slot {old_slot:?} -> {new_slot}, gen={gen})",
@@ -405,10 +363,7 @@ impl<B: BlockBackend> XarmDispatcher<B> {
                     Err(err) => {
                         let st = map_store_error(&err);
                         (
-                            Some(XarmReply {
-                                msg: req.reply(st, 0, bank),
-                                ool_in: Vec::new(),
-                            }),
+                            Some(XarmReply::new(req.reply(st, 0, bank), Vec::new())),
                             format!(
                                 "WRITE_UUID bank={bank} {} -> ERR {st:#04x} ({err})",
                                 format_hex(&uuid)
@@ -421,10 +376,7 @@ impl<B: BlockBackend> XarmDispatcher<B> {
             OP_DELETE_UUID => {
                 if len < 16 || len > MAX_OOL_FRAME || ool_out.len() < 16 {
                     return (
-                        Some(XarmReply {
-                            msg: req.reply(STATUS_EINVAL, 0, bank),
-                            ool_in: Vec::new(),
-                        }),
+                        Some(XarmReply::new(req.reply(STATUS_EINVAL, 0, bank), Vec::new())),
                         format!("DELETE_UUID bank={bank} len={len} -> EINVAL"),
                     );
                 }
@@ -438,10 +390,7 @@ impl<B: BlockBackend> XarmDispatcher<B> {
                 let key = RecordKey { kind, uuid };
                 match self.store.delete(key) {
                     Ok(erased_slot) => (
-                        Some(XarmReply {
-                            msg: req.reply(STATUS_OK, 0, bank),
-                            ool_in: Vec::new(),
-                        }),
+                        Some(XarmReply::new(req.reply(STATUS_OK, 0, bank), Vec::new())),
                         format!(
                             "DELETE_UUID bank={bank} {} -> OK (erased={erased_slot:?})",
                             format_hex(&uuid)
@@ -450,10 +399,7 @@ impl<B: BlockBackend> XarmDispatcher<B> {
                     Err(err) => {
                         let st = map_store_error(&err);
                         (
-                            Some(XarmReply {
-                                msg: req.reply(st, 0, bank),
-                                ool_in: Vec::new(),
-                            }),
+                            Some(XarmReply::new(req.reply(st, 0, bank), Vec::new())),
                             format!(
                                 "DELETE_UUID bank={bank} {} -> ERR {st:#04x} ({err})",
                                 format_hex(&uuid)
@@ -483,19 +429,13 @@ impl<B: BlockBackend> XarmDispatcher<B> {
                     format!("ANALYTICS len={len} (ignored version) -> OK")
                 };
                 (
-                    Some(XarmReply {
-                        msg: req.reply(STATUS_OK, 0, 0),
-                        ool_in: Vec::new(),
-                    }),
+                    Some(XarmReply::new(req.reply(STATUS_OK, 0, 0), Vec::new())),
                     note,
                 )
             }
 
             unknown => (
-                Some(XarmReply {
-                    msg: req.reply(STATUS_EINVAL, 0, 0),
-                    ool_in: Vec::new(),
-                }),
+                Some(XarmReply::new(req.reply(STATUS_EINVAL, 0, 0), Vec::new())),
                 format!("UNKNOWN_OP {unknown:#04x} -> EINVAL (fail closed)"),
             ),
         }

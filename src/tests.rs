@@ -260,8 +260,12 @@ fn test_power_cut_before_old_slot_erase_recovers_higher_gen() {
         make_req(OP_WRITE_ROOT, 0x31, new_root.len() as u16, 0, crc),
         new_root,
     );
-    assert_eq!(r.unwrap().msg.op_or_status, STATUS_EIO);
-    // Must latch fail-closed after Step 3 erase failure so new_slot is never overwritten.
+    let r = r.unwrap();
+    // Write + flush + verify succeeded -> SEP gets STATUS_OK BEFORE old-slot erase!
+    assert_eq!(r.msg.op_or_status, STATUS_OK);
+    assert_eq!(r.post_ack_erase_slot, Some(1));
+    // Post-ACK erase of old slot hits simulated power cut -> latches fail-closed.
+    assert!(disp.store.erase_superseded_slot(1).is_err());
     assert!(disp.store.is_fault_latched());
 
     // Simulate reboot: both old (gen 10) and new (gen 12) valid slots are on disk.
@@ -341,7 +345,11 @@ fn test_existing_and_new_leaf_cow_updates_and_deletes() {
         make_req(OP_WRITE_UUID, 1, updated_shared.len() as u16, 1, crc),
         &updated_shared,
     );
-    assert_eq!(r.unwrap().msg.op_or_status, STATUS_OK);
+    let r = r.unwrap();
+    assert_eq!(r.msg.op_or_status, STATUS_OK);
+    if let Some(old_slot) = r.post_ack_erase_slot {
+        disp.store.erase_superseded_slot(old_slot).unwrap();
+    }
 
     let (r, _) = disp.handle(make_req(OP_READ_UUID, 2, 16, 1, 0), &[0xbb; 16]);
     let r = r.unwrap();
@@ -413,8 +421,9 @@ fn test_real_rid1_gigalocker_copy_if_present() {
 fn test_missing_root_fails_closed_without_writing() {
     let mut b = MemBackend::new_empty();
     b.seed_slot(0, KIND_BANK1_ROOT, ZERO_UUID, 1, b"only-bank1");
+    // Put non-zero garbage in slot 3 (e.g. from a bad extent map) — repair MUST NOT zero it!
     b.buf[3 * GL_SLOT_SIZE..3 * GL_SLOT_SIZE + 64].fill(0x5a);
-    b.fail_on_write = Some(1);
+    b.fail_on_write = Some(1); // any write attempt would fail with Io instead of MissingRoots
     let res = GlStore::open_and_repair(b, true);
     assert!(matches!(
         res,
@@ -428,8 +437,9 @@ fn test_missing_root_fails_closed_without_writing() {
 #[test]
 fn test_unrecognized_valid_crc_record_fails_closed_without_writing() {
     let mut b = seeded_backend();
+    // Seed a slot with a valid CRC-32 payload but unknown kind=9 (not a torn write).
     b.seed_slot(10, 9, [0x11; 16], 50, b"future-sep-record");
-    b.fail_on_write = Some(1);
+    b.fail_on_write = Some(1); // any write attempt would fail with Io instead of UnknownValidRecord
     let res = GlStore::open_and_repair(b, true);
     assert!(matches!(
         res,
