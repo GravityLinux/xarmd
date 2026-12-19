@@ -45,7 +45,9 @@ const BTREE_NODE_PHYS_SIZE: usize = 56;
 const BTREE_INFO_SIZE: usize = 40;
 
 const UF_COMPRESSED: u32 = 0x20;
-const INODE_WAS_EVER_CLONED: u64 = 0x0002_0000;
+const INODE_WAS_CLONED: u64 = 0x0000_0010;
+const INODE_IS_SPARSE: u64 = 0x0000_0200;
+const INODE_WAS_EVER_CLONED: u64 = 0x0000_0400;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PhysicalExtent {
@@ -423,7 +425,7 @@ pub fn resolve_gigalocker_extents(file: &File) -> io::Result<ResolvedGigalocker>
     collect_fs_leaves(file, part_off, vol_omap_oid, root_paddr, 0, &mut leaves)?;
 
     let mut gl_candidates: Vec<(u64, String)> = Vec::new();
-    let mut inodes: BTreeMap<u64, (u64, u32)> = BTreeMap::new(); // ino -> (internal_flags, bsd_flags)
+    let mut inodes: BTreeMap<u64, (u64, u64, u32)> = BTreeMap::new(); // ino -> (private_id, internal_flags, bsd_flags)
     let mut extents_by_ino: BTreeMap<u64, Vec<PhysicalExtent>> = BTreeMap::new();
 
     for node in &leaves {
@@ -462,10 +464,11 @@ pub fn resolve_gigalocker_extents(file: &File) -> io::Result<ResolvedGigalocker>
                         }
                     }
                 }
-                APFS_TYPE_INODE if v.len() >= 76 => {
+                APFS_TYPE_INODE if v.len() >= 72 => {
+                    let private_id = le64(v, 8);
                     let internal_flags = le64(v, 48);
-                    let bsd_flags = le32(v, 72);
-                    inodes.insert(oid, (internal_flags, bsd_flags));
+                    let bsd_flags = le32(v, 68);
+                    inodes.insert(oid, (private_id, internal_flags, bsd_flags));
                 }
                 APFS_TYPE_FILE_EXTENT if k.len() >= 16 && v.len() >= 16 => {
                     let logical_off = le64(k, 8);
@@ -500,22 +503,36 @@ pub fn resolve_gigalocker_extents(file: &File) -> io::Result<ResolvedGigalocker>
     }
     let (gl_ino, filename) = gl_candidates.remove(0);
 
-    if let Some(&(internal_flags, bsd_flags)) = inodes.get(&gl_ino) {
-        if (bsd_flags & UF_COMPRESSED) != 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "refusing raw-extent access: .gl file is APFS-compressed",
-            ));
-        }
-        if (internal_flags & INODE_WAS_EVER_CLONED) != 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "refusing raw-extent access: .gl file has INODE_WAS_EVER_CLONED set",
-            ));
-        }
+    let &(private_id, internal_flags, bsd_flags) = inodes.get(&gl_ino).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("missing APFS inode record for .gl file '{filename}' (ino={gl_ino})"),
+        )
+    })?;
+    if (bsd_flags & UF_COMPRESSED) != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "refusing raw-extent access: .gl file is APFS-compressed",
+        ));
+    }
+    if (internal_flags & (INODE_WAS_CLONED | INODE_WAS_EVER_CLONED)) != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "refusing raw-extent access: .gl file has clone flag set (internal_flags={internal_flags:#x})"
+            ),
+        ));
+    }
+    if (internal_flags & INODE_IS_SPARSE) != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "refusing raw-extent access: .gl file has INODE_IS_SPARSE set (internal_flags={internal_flags:#x})"
+            ),
+        ));
     }
 
-    let mut extents = extents_by_ino.remove(&gl_ino).ok_or_else(|| {
+    let mut extents = extents_by_ino.remove(&private_id).ok_or_else(|| {
         io::Error::new(io::ErrorKind::InvalidData, ".gl file has no physical extents")
     })?;
     extents.sort_by_key(|e| e.logical_off);
