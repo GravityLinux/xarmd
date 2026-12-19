@@ -9,7 +9,7 @@
 
 use std::collections::BTreeMap;
 use std::fs::{self, File};
-use std::io;
+use std::io::{self, Seek, SeekFrom};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 
@@ -106,9 +106,20 @@ fn verify_apfs_block(buf: &[u8; APFS_BLOCK_SIZE], ctx: &str) -> io::Result<()> {
     Ok(())
 }
 
-/// Find the byte offset of the unique `Apple_APFS_ISC` partition inside a GPT disk.
+/// GPT partition bounds for the unique `Apple_APFS_ISC` partition.
+#[derive(Debug, Clone, Copy)]
+struct IscGptPartition {
+    /// 1-based GPT partition number (matches Linux `nvme0n1p{part_num}`).
+    part_num: usize,
+    /// Start byte offset from disk byte 0.
+    start_byte: u64,
+    /// Partition length in bytes.
+    size_bytes: u64,
+}
+
+/// Find the unique `Apple_APFS_ISC` partition inside a GPT disk.
 /// Verifies both the GPT header CRC-32 and the partition entry array CRC-32.
-fn find_isc_gpt_partition_offset(file: &File) -> io::Result<u64> {
+fn find_isc_gpt_partition(file: &File) -> io::Result<IscGptPartition> {
     // Check GPT header at LBA 1 (4 KiB sectors on Apple NVMe).
     let hdr = read_block(file, 0, 1)?;
     if &hdr[0..8] != b"EFI PART" {
@@ -165,13 +176,33 @@ fn find_isc_gpt_partition_offset(file: &File) -> io::Result<u64> {
         let ent = &table[i * part_sz..(i + 1) * part_sz];
         if ent[0..16] == APPLE_APFS_ISC_GUID {
             let first_lba = le64(ent, 32);
+            let last_lba = le64(ent, 40);
+            if last_lba < first_lba {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid Apple_APFS_ISC GPT partition LBA range",
+                ));
+            }
+            let start_byte = first_lba.checked_mul(SECTOR_SIZE).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "GPT first_lba overflow")
+            })?;
+            let lba_count = (last_lba - first_lba)
+                .checked_add(1)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "GPT size overflow"))?;
+            let size_bytes = lba_count.checked_mul(SECTOR_SIZE).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "GPT partition byte size overflow")
+            })?;
             if found.is_some() {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "multiple Apple_APFS_ISC partitions found",
                 ));
             }
-            found = Some(first_lba * SECTOR_SIZE);
+            found = Some(IscGptPartition {
+                part_num: i + 1,
+                start_byte,
+                size_bytes,
+            });
         }
     }
 
@@ -183,23 +214,78 @@ fn find_isc_gpt_partition_offset(file: &File) -> io::Result<u64> {
     })
 }
 
-/// Auto-discover the unique whole-disk block device under `/sys/block` whose GPT
-/// contains an `Apple_APFS_ISC` partition (`69646961-6700-11aa-aa11-00306543ecac`).
-/// Fails closed if zero or more than one matching disk is found.
+/// Check that a `/sys/block/<dev>` entry is a non-removable internal Apple NVMe
+/// device (`nvme-apple` platform driver) rather than USB/Thunderbolt/SD storage.
+fn is_internal_apple_nvme(sys_block_dir: &Path) -> bool {
+    let Ok(rem) = fs::read_to_string(sys_block_dir.join("removable")) else {
+        return false;
+    };
+    if rem.trim() != "0" {
+        return false;
+    }
+    for rel in ["device/device/driver", "device/driver"] {
+        if let Ok(target) = fs::canonicalize(sys_block_dir.join(rel)) {
+            if target.file_name().and_then(|n| n.to_str()) == Some("nvme-apple") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Auto-discover the unique `Apple_APFS_ISC` **partition** device (e.g. `/dev/nvme0n1p1`)
+/// on the internal `nvme-apple` disk (`69646961-6700-11aa-aa11-00306543ecac`).
+/// Opening the partition device rather than the whole disk delegates partition
+/// bounds enforcement to the Linux block layer.
+/// Fails closed if zero or more than one matching partition is found.
 pub fn discover_isc_block_device() -> io::Result<PathBuf> {
     let mut matches = Vec::new();
     for entry in fs::read_dir("/sys/block")? {
         let entry = entry?;
-        // Only inspect hardware-backed block devices (skip loop/ram/zram/dm).
-        if !entry.path().join("device").exists() {
+        let sys_dir = entry.path();
+        if !is_internal_apple_nvme(&sys_dir) {
             continue;
         }
-        let dev_path = Path::new("/dev").join(entry.file_name());
-        let Ok(f) = open_block_direct(&dev_path, false) else {
+        let disk_name = entry.file_name();
+        let disk_str = disk_name.to_string_lossy();
+        let disk_path = Path::new("/dev").join(&disk_name);
+        let Ok(f) = open_block_direct(&disk_path, false) else {
             continue;
         };
-        if find_isc_gpt_partition_offset(&f).is_ok() {
-            matches.push(dev_path);
+        let Ok(part) = find_isc_gpt_partition(&f) else {
+            continue;
+        };
+
+        let part_name = if disk_str
+            .chars()
+            .last()
+            .is_some_and(|c| c.is_ascii_digit())
+        {
+            format!("{disk_str}p{}", part.part_num)
+        } else {
+            format!("{disk_str}{}", part.part_num)
+        };
+        let part_sys = sys_dir.join(&part_name);
+        let Some(start_512) = fs::read_to_string(part_sys.join("start"))
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+        else {
+            continue;
+        };
+        let Some(size_512) = fs::read_to_string(part_sys.join("size"))
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+        else {
+            continue;
+        };
+        if start_512.checked_mul(512) != Some(part.start_byte)
+            || size_512.checked_mul(512) != Some(part.size_bytes)
+        {
+            continue;
+        }
+        let part_path = Path::new("/dev").join(&part_name);
+        if part_path.exists() {
+            matches.push(part_path);
         }
     }
 
@@ -207,23 +293,26 @@ pub fn discover_isc_block_device() -> io::Result<PathBuf> {
         1 => Ok(matches.pop().unwrap()),
         0 => Err(io::Error::new(
             io::ErrorKind::NotFound,
-            "no block device with Apple_APFS_ISC GPT partition found",
+            "no internal nvme-apple Apple_APFS_ISC partition found",
         )),
         n => Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            format!("ambiguous: {n} block devices contain Apple_APFS_ISC: {matches:?}"),
+            format!("ambiguous: {n} internal nvme-apple Apple_APFS_ISC partitions found: {matches:?}"),
         )),
     }
 }
 
-/// Detect whether `file` begins with an APFS NXSB directly or a GPT disk
-/// containing `Apple_APFS_ISC`.
-fn find_isc_partition_offset(file: &File) -> io::Result<u64> {
+/// Detect whether `file` begins with an APFS NXSB directly (partition device / raw
+/// APFS image) or a GPT disk containing `Apple_APFS_ISC`.
+/// Returns `(part_off_bytes, optional_partition_size_bytes)`.
+fn find_isc_partition_bounds(file: &File) -> io::Result<(u64, Option<u64>)> {
     let blk0 = read_block(file, 0, 0)?;
     if &blk0[32..36] == NX_MAGIC && le64(&blk0, 0) == apfs_fletcher64(&blk0) {
-        return Ok(0);
+        let len = (&*file).seek(SeekFrom::End(0)).ok().filter(|&l| l > 0);
+        return Ok((0, len));
     }
-    find_isc_gpt_partition_offset(file)
+    let part = find_isc_gpt_partition(file)?;
+    Ok((part.start_byte, Some(part.size_bytes)))
 }
 
 fn walk_omap(
@@ -334,7 +423,7 @@ fn collect_fs_leaves(
 
 /// Resolve the live physical extents of the single `*.gl` file in `Apple_APFS_ISC` / `xART`.
 pub fn resolve_gigalocker_extents(file: &File) -> io::Result<ResolvedGigalocker> {
-    let part_off = find_isc_partition_offset(file)?;
+    let (part_off, part_size) = find_isc_partition_bounds(file)?;
 
     // 1. Read NXSB at block 0 and scan checkpoint descriptor area for newest valid NXSB.
     let sb0 = read_block(file, part_off, 0)?;
@@ -364,6 +453,19 @@ pub fn resolve_gigalocker_extents(file: &File) -> io::Result<ResolvedGigalocker>
             }
         }
     }
+
+    let nx_block_count = le64(&best_sb, 40);
+    let container_bytes = nx_block_count
+        .checked_mul(APFS_BLOCK_SIZE as u64)
+        .filter(|&b| b > 0)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid nx_block_count"))?;
+    let max_part_bytes = match part_size {
+        Some(ps) => container_bytes.min(ps),
+        None => container_bytes,
+    };
+    let max_phys_end = part_off.checked_add(max_part_bytes).ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidData, "container end offset overflow")
+    })?;
 
     let omap_oid = le64(&best_sb, 160);
 
@@ -426,7 +528,7 @@ pub fn resolve_gigalocker_extents(file: &File) -> io::Result<ResolvedGigalocker>
 
     let mut gl_candidates: Vec<(u64, String)> = Vec::new();
     let mut inodes: BTreeMap<u64, (u64, u64, u32)> = BTreeMap::new(); // ino -> (private_id, internal_flags, bsd_flags)
-    let mut extents_by_ino: BTreeMap<u64, Vec<PhysicalExtent>> = BTreeMap::new();
+    let mut raw_extents_by_id: BTreeMap<u64, Vec<(u64, u64, u64)>> = BTreeMap::new(); // id -> (logical_off, phys_blk, len)
 
     for node in &leaves {
         let flags = le16(node, 32);
@@ -475,16 +577,10 @@ pub fn resolve_gigalocker_extents(file: &File) -> io::Result<ResolvedGigalocker>
                     let len_and_flags = le64(v, 0);
                     let len = len_and_flags & ((1u64 << 56) - 1);
                     let phys_blk = le64(v, 8);
-                    let phys_byte_off = part_off
-                        .checked_add(phys_blk * APFS_BLOCK_SIZE as u64)
-                        .ok_or_else(|| {
-                            io::Error::new(io::ErrorKind::InvalidData, "extent offset overflow")
-                        })?;
-                    extents_by_ino.entry(oid).or_default().push(PhysicalExtent {
-                        logical_off,
-                        phys_byte_off,
-                        len,
-                    });
+                    raw_extents_by_id
+                        .entry(oid)
+                        .or_default()
+                        .push((logical_off, phys_blk, len));
                 }
                 _ => {}
             }
@@ -532,12 +628,33 @@ pub fn resolve_gigalocker_extents(file: &File) -> io::Result<ResolvedGigalocker>
         ));
     }
 
-    let mut extents = extents_by_ino.remove(&private_id).ok_or_else(|| {
+    let raw_extents = raw_extents_by_id.remove(&private_id).ok_or_else(|| {
         io::Error::new(io::ErrorKind::InvalidData, ".gl file has no physical extents")
     })?;
+    let mut extents = Vec::with_capacity(raw_extents.len());
+    for (logical_off, phys_blk, len) in raw_extents {
+        if phys_blk == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(".gl extent at logical_off={logical_off:#x} is a sparse hole (phys_blk=0)"),
+            ));
+        }
+        let phys_rel = phys_blk.checked_mul(APFS_BLOCK_SIZE as u64).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "extent block offset overflow")
+        })?;
+        let phys_byte_off = part_off.checked_add(phys_rel).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "extent offset overflow")
+        })?;
+        extents.push(PhysicalExtent {
+            logical_off,
+            phys_byte_off,
+            len,
+        });
+    }
     extents.sort_by_key(|e| e.logical_off);
 
-    // Verify contiguous logical coverage starting at 0, 4 KiB aligned, no gaps or overlaps.
+    // Verify contiguous logical coverage starting at 0, 4 KiB aligned, no gaps/overlaps,
+    // and strictly within the APFS container / partition bounds.
     let mut cursor = 0u64;
     for ext in &extents {
         if ext.logical_off != cursor {
@@ -558,7 +675,40 @@ pub fn resolve_gigalocker_extents(file: &File) -> io::Result<ResolvedGigalocker>
                 format!(".gl extent misaligned: {ext:?}"),
             ));
         }
-        cursor += ext.len;
+        let phys_end = ext.phys_byte_off.checked_add(ext.len).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, ".gl extent physical end overflow")
+        })?;
+        if ext.phys_byte_off < part_off || phys_end > max_phys_end {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    ".gl extent [{:#x}..{:#x}) escapes APFS container/partition [{part_off:#x}..{max_phys_end:#x})",
+                    ext.phys_byte_off, phys_end
+                ),
+            ));
+        }
+        cursor = cursor.checked_add(ext.len).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, ".gl logical size overflow")
+        })?;
+    }
+
+    // Reject physically overlapping extents (aliasing the same physical blocks twice).
+    let mut phys_sorted = extents.clone();
+    phys_sorted.sort_by_key(|e| e.phys_byte_off);
+    for pair in phys_sorted.windows(2) {
+        let prev_end = pair[0].phys_byte_off + pair[0].len;
+        if prev_end > pair[1].phys_byte_off {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    ".gl extents physically overlap: [{:#x}..{:#x}) and [{:#x}..{:#x})",
+                    pair[0].phys_byte_off,
+                    prev_end,
+                    pair[1].phys_byte_off,
+                    pair[1].phys_byte_off + pair[1].len
+                ),
+            ));
+        }
     }
 
     let min_size = (crate::gl::GL_NUM_SLOTS * crate::gl::GL_SLOT_SIZE) as u64;
