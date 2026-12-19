@@ -128,7 +128,11 @@ impl<B: BlockBackend> XarmDispatcher<B> {
 
         match req.op_or_status {
             OP_READY_QUERY => {
-                let flag = if self.protected_data_access { 1 } else { 0 };
+                let flag = if self.protected_data_access && !self.store.is_fault_latched() {
+                    1
+                } else {
+                    0
+                };
                 let reply = XarmReply {
                     msg: req.reply(STATUS_OK, 0, flag),
                     ool_in: Vec::new(),
@@ -500,15 +504,13 @@ impl<B: BlockBackend> XarmDispatcher<B> {
 
 fn map_store_error(err: &StoreError) -> u8 {
     match err {
-        StoreError::Io(_)
+        StoreError::FaultLatched
+        | StoreError::Io(_)
         | StoreError::NoFreeSlot
         | StoreError::VerifyMismatch { .. }
         | StoreError::UnknownValidRecord { .. }
         | StoreError::DirtyDiskState { .. } => STATUS_EIO,
-        StoreError::ReadOnlyPut { .. }
-        | StoreError::ReadOnlyDelete { .. }
-        | StoreError::PayloadTooLarge
-        | StoreError::MissingRoots { .. } => STATUS_EINVAL,
+        StoreError::PayloadTooLarge | StoreError::MissingRoots { .. } => STATUS_EINVAL,
     }
 }
 

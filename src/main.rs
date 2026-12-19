@@ -3,8 +3,6 @@
 //!
 //! Auto-discovers the unique NVMe disk containing `Apple_APFS_ISC` by GPT type
 //! GUID, the `apple-sep-xarm` RPMSG endpoint, and `/chosen/apple,apfs-preboot-uuid`.
-//!
-//! Strictly read-only (`O_RDONLY`) unless `--allow-writes` is explicitly passed.
 
 mod apfs;
 mod crc;
@@ -24,18 +22,16 @@ use crate::xarm::{parse_uuid_str, XarmDispatcher, XarmMsg, MAX_OOL_FRAME};
 const OS_UUID_DT_PATH: &str = "/sys/firmware/devicetree/base/chosen/apple,apfs-preboot-uuid";
 const RPMSG_CLASS_DIR: &str = "/sys/class/rpmsg";
 
-fn parse_allow_writes() -> Result<bool, String> {
-    let mut allow_writes = false;
+fn parse_args() -> Result<(), String> {
     for arg in env::args().skip(1) {
         match arg.as_str() {
-            "--allow-writes" => allow_writes = true,
             "--help" | "-h" => {
-                return Err("Usage: apple-xarmd [--allow-writes]".to_string());
+                return Err("Usage: apple-xarmd".to_string());
             }
-            other => return Err(format!("unknown argument: {other}\nUsage: apple-xarmd [--allow-writes]")),
+            other => return Err(format!("unknown argument: {other}\nUsage: apple-xarmd")),
         }
     }
-    Ok(allow_writes)
+    Ok(())
 }
 
 fn discover_xarm_rpmsg() -> io::Result<PathBuf> {
@@ -73,14 +69,10 @@ fn log_line(line: &str) {
 }
 
 fn main() {
-    let allow_writes = match parse_allow_writes() {
-        Ok(v) => v,
-        Err(msg) => {
-            eprintln!("{msg}");
-            std::process::exit(2);
-        }
-    };
-    let read_only = !allow_writes;
+    if let Err(msg) = parse_args() {
+        eprintln!("{msg}");
+        std::process::exit(2);
+    }
 
     // 1. Discover apple-sep-xarm RPMSG endpoint (do not open until .gl preflight passes).
     let rpmsg_path = discover_xarm_rpmsg().unwrap_or_else(|e| {
@@ -95,15 +87,12 @@ fn main() {
     });
 
     log_line(&format!(
-        "starting (mode={}, o_direct=true, nvme={}, rpmsg={})",
-        if read_only { "READ-ONLY" } else { "READ-WRITE" },
+        "starting (o_direct=true, nvme={}, rpmsg={})",
         nvme_path.display(),
         rpmsg_path.display()
     ));
 
-    // Gate write access at the OS file-descriptor level: without --allow-writes,
-    // the block device is opened strictly O_RDONLY | O_DIRECT.
-    let nvme_file = open_block_direct(&nvme_path, allow_writes).unwrap_or_else(|e| {
+    let nvme_file = open_block_direct(&nvme_path, true).unwrap_or_else(|e| {
         eprintln!("failed to open {} with O_DIRECT: {e}", nvme_path.display());
         std::process::exit(1);
     });
@@ -118,13 +107,12 @@ fn main() {
         resolved.filename, resolved.file_size, resolved.container_xid, resolved.extents
     ));
 
-    // 4. Parse all 170 .gl slots, verify CRC-32s, and require both roots.
+    // 4. Parse all 170 .gl slots, verify CRC-32s, and require both roots before any repair.
     let backend = ExtentFileBackend::new(nvme_file, resolved.extents, resolved.file_size);
-    let (store, repair) =
-        GlStore::open_and_repair(backend, read_only, true).unwrap_or_else(|e| {
-            eprintln!(".gl boot repair / root check failed (failing closed): {e:?}");
-            std::process::exit(1);
-        });
+    let (store, repair) = GlStore::open_and_repair(backend, true).unwrap_or_else(|e| {
+        eprintln!(".gl boot repair / root check failed (failing closed): {e:?}");
+        std::process::exit(1);
+    });
     log_line(&format!("boot repair complete: {repair:?}"));
 
     // 5. Startup dry-run preflight: identify next update/append slots and verify O_DIRECT reachability.

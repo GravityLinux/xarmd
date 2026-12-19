@@ -121,9 +121,9 @@ fn make_req(op: u8, tag: u8, len: u16, bank: u8, crc16: u16) -> XarmMsg {
 }
 
 #[test]
-fn test_read_only_mode_blocks_all_writes_and_serves_boot() {
+fn test_boot_protocol_and_basic_dispatch() {
     let backend = seeded_backend();
-    let (store, rep) = GlStore::open_and_repair(backend, true, true).unwrap();
+    let (store, rep) = GlStore::open_and_repair(backend, true).unwrap();
     assert_eq!(rep.valid_slots, 4);
     assert_eq!(rep.max_generation, 11);
 
@@ -165,32 +165,10 @@ fn test_read_only_mode_blocks_all_writes_and_serves_boot() {
     let (r, _) = disp.handle(make_req(OP_ANALYTICS, 0x18, 5, 0, 0), &[1, 0x48, 0x07, 0, 0]);
     assert_eq!(r.unwrap().msg.op_or_status, STATUS_OK);
 
-    // 6. Write root in read-only mode -> EINVAL, rich dry-run telemetry, and ZERO disk writes
-    let payload = b"new-bank0-root";
-    let crc = crc16_ccitt_false(payload);
-    let (r, summary) = disp.handle(
-        make_req(OP_WRITE_ROOT, 0x20, payload.len() as u16, 0, crc),
-        payload,
-    );
-    assert_eq!(r.unwrap().msg.op_or_status, STATUS_EINVAL);
-    assert!(
-        summary.contains("DRY-RUN blocked before write (would write slot Some(1) -> 0, gen=12"),
-        "unexpected dry-run summary: {summary}"
-    );
-
-    // 6b. Delete absent UUID in read-only mode -> OK (zero-write no-op, spec §1.3)
+    // 6. Delete absent UUID -> OK (zero-write no-op, spec §1.3)
     let absent_uuid = [0x49u8; 16];
     let (r, _) = disp.handle(make_req(OP_DELETE_UUID, 0x22, 16, 0, 0), &absent_uuid);
     assert_eq!(r.unwrap().msg.op_or_status, STATUS_OK);
-
-    // 6c. Delete present UUID in read-only mode -> DRY-RUN blocked before erase
-    let present_uuid = [0xaau8; 16];
-    let (r, summary) = disp.handle(make_req(OP_DELETE_UUID, 0x23, 16, 0, 0), &present_uuid);
-    assert_eq!(r.unwrap().msg.op_or_status, STATUS_EINVAL);
-    assert!(
-        summary.contains("DRY-RUN blocked before erase (would zero 4 KiB at slot 2"),
-        "expected read-only dry-run erase telemetry: {summary}"
-    );
 
     // 7. Unknown opcode -> EINVAL
     let (r, _) = disp.handle(make_req(0x14, 0x21, 0, 0, 0), &[]);
@@ -202,7 +180,7 @@ fn test_read_only_mode_blocks_all_writes_and_serves_boot() {
 
 #[test]
 fn test_crc16_mismatch_rejected_before_disk_write() {
-    let (store, _) = GlStore::open_and_repair(seeded_backend(), false, true).unwrap();
+    let (store, _) = GlStore::open_and_repair(seeded_backend(), true).unwrap();
     let mut disp = XarmDispatcher::new(store, None, true);
 
     // Missing OS UUID -> ENOENT
@@ -226,7 +204,7 @@ fn test_power_cut_torn_new_slot_preserves_old_version() {
     let mut backend = seeded_backend();
     backend.torn_on_write = Some(1); // power dies halfway through writing new slot
 
-    let (store, _) = GlStore::open_and_repair(backend, false, true).unwrap();
+    let (store, _) = GlStore::open_and_repair(backend, true).unwrap();
     let mut disp = XarmDispatcher::new(store, None, true);
 
     let new_root = vec![0x5au8; 512];
@@ -242,9 +220,9 @@ fn test_power_cut_torn_new_slot_preserves_old_version() {
     let mut disk = disp.store.into_backend();
     disk.torn_on_write = None;
     disk.power_cut = false;
-    let (reopened, repair) = GlStore::open_and_repair(disk, false, true).unwrap();
+    let (reopened, repair) = GlStore::open_and_repair(disk, true).unwrap();
     assert_eq!(repair.wiped_corrupt.len(), 1);
-    assert!(!reopened.is_read_only());
+    assert!(!reopened.is_fault_latched());
     assert_eq!(reopened.record_count(), 4);
     assert_eq!(
         reopened
@@ -273,7 +251,7 @@ fn test_power_cut_before_old_slot_erase_recovers_higher_gen() {
     // Write #1 = full new slot succeeds; Write #2 = old slot erase fails (power cut).
     backend.fail_on_write = Some(2);
 
-    let (store, _) = GlStore::open_and_repair(backend, false, true).unwrap();
+    let (store, _) = GlStore::open_and_repair(backend, true).unwrap();
     let mut disp = XarmDispatcher::new(store, None, true);
 
     let new_root = b"bank0-root-v12-complete";
@@ -284,12 +262,12 @@ fn test_power_cut_before_old_slot_erase_recovers_higher_gen() {
     );
     assert_eq!(r.unwrap().msg.op_or_status, STATUS_EIO);
     // Must latch fail-closed after Step 3 erase failure so new_slot is never overwritten.
-    assert!(disp.store.is_read_only());
+    assert!(disp.store.is_fault_latched());
 
     // Simulate reboot: both old (gen 10) and new (gen 12) valid slots are on disk.
     let mut disk = disp.store.into_backend();
     disk.fail_on_write = None;
-    let (reopened, repair) = GlStore::open_and_repair(disk, false, true).unwrap();
+    let (reopened, repair) = GlStore::open_and_repair(disk, true).unwrap();
     assert_eq!(repair.wiped_duplicates, vec![1]); // old slot 1 wiped
     assert_eq!(
         reopened
@@ -316,7 +294,7 @@ fn test_reserved_spare_slot_protects_root_updates_at_capacity() {
         b.seed_slot(i, KIND_BANK1_LEAF, u, i as u64 + 10, b"leaf");
     }
 
-    let (store, _) = GlStore::open_and_repair(b, false, true).unwrap();
+    let (store, _) = GlStore::open_and_repair(b, true).unwrap();
     let mut disp = XarmDispatcher::new(store, None, true);
 
     // Attempting to insert a NEW UUID record when only 1 slot is free MUST fail (EIO) to keep spare slot!
@@ -351,7 +329,7 @@ fn test_reserved_spare_slot_protects_root_updates_at_capacity() {
 
 #[test]
 fn test_existing_and_new_leaf_cow_updates_and_deletes() {
-    let (store, _) = GlStore::open_and_repair(seeded_backend(), false, true).unwrap();
+    let (store, _) = GlStore::open_and_repair(seeded_backend(), true).unwrap();
     let mut disp = XarmDispatcher::new(store, None, true);
 
     // Pre-existing shared Bank 1 leaf [0xbb; 16] (e.g. SEP's internal sks keybag registry leaf):
@@ -404,7 +382,7 @@ fn test_real_rid1_gigalocker_copy_if_present() {
     }
     let bytes = std::fs::read(path).unwrap();
     let backend = MemBackend::from_bytes(bytes);
-    let (store, rep) = GlStore::open_and_repair(backend, true, true).unwrap();
+    let (store, rep) = GlStore::open_and_repair(backend, true).unwrap();
     assert_eq!(rep.valid_slots, 12);
     assert!(rep.wiped_corrupt.is_empty());
     assert!(rep.wiped_duplicates.is_empty());
@@ -437,7 +415,7 @@ fn test_missing_root_fails_closed_without_writing() {
     b.seed_slot(0, KIND_BANK1_ROOT, ZERO_UUID, 1, b"only-bank1");
     b.buf[3 * GL_SLOT_SIZE..3 * GL_SLOT_SIZE + 64].fill(0x5a);
     b.fail_on_write = Some(1);
-    let res = GlStore::open_and_repair(b, false, true);
+    let res = GlStore::open_and_repair(b, true);
     assert!(matches!(
         res,
         Err(StoreError::MissingRoots {
@@ -452,7 +430,7 @@ fn test_unrecognized_valid_crc_record_fails_closed_without_writing() {
     let mut b = seeded_backend();
     b.seed_slot(10, 9, [0x11; 16], 50, b"future-sep-record");
     b.fail_on_write = Some(1);
-    let res = GlStore::open_and_repair(b, false, true);
+    let res = GlStore::open_and_repair(b, true);
     assert!(matches!(
         res,
         Err(StoreError::UnknownValidRecord {
@@ -536,7 +514,7 @@ fn test_aligned_buf_and_preflight_dry_run() {
     assert!(AlignedBuf::new_zeroed(123).is_err());
 
     // Seeded backend has slots 1,2,4,6 occupied -> free slots start at 0, 3, 5, ...
-    let (store, _) = GlStore::open_and_repair(seeded_backend(), true, true).unwrap();
+    let (store, _) = GlStore::open_and_repair(seeded_backend(), true).unwrap();
     let pf = store.preflight_dry_run().unwrap();
     assert_eq!(pf.free_slots, GL_NUM_SLOTS - 4);
     assert_eq!(pf.bank0_root_slot, 1);
@@ -556,7 +534,7 @@ fn test_aligned_buf_and_preflight_dry_run() {
         u[1] = 1;
         almost_full.seed_slot(s, KIND_BANK0_LEAF, u, s as u64 + 10, b"leaf");
     }
-    let (store_full, _) = GlStore::open_and_repair(almost_full, true, true).unwrap();
+    let (store_full, _) = GlStore::open_and_repair(almost_full, true).unwrap();
     assert!(matches!(
         store_full.preflight_dry_run(),
         Err(StoreError::NoFreeSlot)
@@ -569,7 +547,7 @@ fn test_verify_mismatch_rolls_back_and_latches_fail_closed() {
     // Corrupt the last padding byte on read-back (outside CRC-32 payload range!),
     // testing the nastiest case where failing to roll back would leave a valid-CRC gen+1 slot.
     disk.corrupt_readback_offset = Some(GL_SLOT_SIZE - 1);
-    let (store, _) = GlStore::open_and_repair(disk, false, true).unwrap();
+    let (store, _) = GlStore::open_and_repair(disk, true).unwrap();
     let mut disp = XarmDispatcher::new(store, None, true);
 
     let new_root = b"bank0-root-v12-corrupt-readback";
@@ -578,16 +556,20 @@ fn test_verify_mismatch_rolls_back_and_latches_fail_closed() {
         make_req(OP_WRITE_ROOT, 0x50, new_root.len() as u16, 0, crc),
         new_root,
     );
-    // 1. Must NACK SEP with EIO and engage fail-closed read-only latch.
+    // 1. Must NACK SEP with EIO and engage fail-closed latch.
     assert_eq!(r.unwrap().msg.op_or_status, STATUS_EIO);
-    assert!(disp.store.is_read_only());
+    assert!(disp.store.is_fault_latched());
+
+    // 1b. READY_QUERY must now report protected_data_access = 0.
+    let (rq, _) = disp.handle(make_req(OP_READY_QUERY, 0x52, 0, 0, 0), &[]);
+    assert_eq!(rq.unwrap().msg.bank_or_flags, 0);
 
     // 2. Subsequent write attempts in this boot MUST fail closed with zero extra writes.
     let (r2, _) = disp.handle(
         make_req(OP_WRITE_ROOT, 0x51, new_root.len() as u16, 0, crc),
         new_root,
     );
-    assert_eq!(r2.unwrap().msg.op_or_status, STATUS_EINVAL);
+    assert_eq!(r2.unwrap().msg.op_or_status, STATUS_EIO);
 
     // 3. Verify disk state: slot 0 (new_slot) was rolled back (first 4 KiB zeroed) and
     //    slot 1 (old_slot) remains intact on reboot with gen=10 and zero corrupt slots.
@@ -596,7 +578,7 @@ fn test_verify_mismatch_rolls_back_and_latches_fail_closed() {
     assert_eq!(&disk.buf[..0x1000], &[0u8; 0x1000]);
 
     disk.corrupt_readback_offset = None;
-    let (reopened, repair) = GlStore::open_and_repair(disk, true, true).unwrap();
+    let (reopened, repair) = GlStore::open_and_repair(disk, true).unwrap();
     assert!(repair.wiped_corrupt.is_empty());
     assert!(repair.wiped_duplicates.is_empty());
     assert_eq!(

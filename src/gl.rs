@@ -112,17 +112,7 @@ pub struct RecordEntry {
 
 #[derive(Debug)]
 pub enum StoreError {
-    ReadOnlyPut {
-        old_slot: Option<usize>,
-        new_slot: usize,
-        new_gen: u64,
-        crc32: u32,
-        logical_off: u64,
-    },
-    ReadOnlyDelete {
-        slot: usize,
-        logical_off: u64,
-    },
+    FaultLatched,
     NoFreeSlot,
     PayloadTooLarge,
     VerifyMismatch { slot: usize },
@@ -135,20 +125,9 @@ pub enum StoreError {
 impl std::fmt::Display for StoreError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            StoreError::ReadOnlyPut {
-                old_slot,
-                new_slot,
-                new_gen,
-                crc32,
-                logical_off,
-            } => write!(
-                f,
-                "DRY-RUN blocked before write (would write slot {old_slot:?} -> {new_slot}, gen={new_gen}, crc32={crc32:#010x}, off={logical_off:#x})"
-            ),
-            StoreError::ReadOnlyDelete { slot, logical_off } => write!(
-                f,
-                "DRY-RUN blocked before erase (would zero 4 KiB at slot {slot}, off={logical_off:#x})"
-            ),
+            StoreError::FaultLatched => {
+                write!(f, "refusing mutation: store latched fail-closed after prior fault")
+            }
             StoreError::NoFreeSlot => write!(f, "no free gigalocker slot available"),
             StoreError::PayloadTooLarge => write!(f, "gigalocker payload exceeds slot capacity"),
             StoreError::VerifyMismatch { slot } => {
@@ -537,16 +516,14 @@ fn scan_disk<B: BlockBackend>(backend: &B) -> Result<GlSnapshot, StoreError> {
 /// Every read, write, delete, and preflight scans all 170 slots fresh from NVMe (`O_DIRECT`).
 pub struct GlStore<B: BlockBackend> {
     backend: B,
-    read_only: bool,
+    fault_latched: bool,
 }
 
 impl<B: BlockBackend> GlStore<B> {
-    /// Open the `.gl` store, scan all 170 slots, and perform pre-handshake boot repair.
-    ///
-    /// In `read_only` mode, corrupt/duplicate slots are reported without issuing disk writes.
+    /// Open the `.gl` store, validate required roots and record formats before touching disk,
+    /// and perform pre-handshake boot repair on bad-CRC torn slots and lower-gen duplicates.
     pub fn open_and_repair(
         mut backend: B,
-        read_only: bool,
         require_both_roots: bool,
     ) -> Result<(Self, BootRepairReport), StoreError> {
         let snap = scan_disk(&backend)?;
@@ -570,11 +547,9 @@ impl<B: BlockBackend> GlStore<B> {
             return Err(StoreError::UnknownValidRecord { slot, flag, kind });
         }
 
-        if !read_only {
-            let zeros = [0u8; GL_ERASE_BLOCK_SIZE];
-            for &slot in snap.corrupt_slots.iter().chain(snap.duplicate_slots.iter()) {
-                backend.write_all_and_flush((slot * GL_SLOT_SIZE) as u64, &zeros)?;
-            }
+        let zeros = [0u8; GL_ERASE_BLOCK_SIZE];
+        for &slot in snap.corrupt_slots.iter().chain(snap.duplicate_slots.iter()) {
+            backend.write_all_and_flush((slot * GL_SLOT_SIZE) as u64, &zeros)?;
         }
 
         let report = BootRepairReport {
@@ -584,11 +559,17 @@ impl<B: BlockBackend> GlStore<B> {
             max_generation: snap.max_generation,
         };
 
-        Ok((Self { backend, read_only }, report))
+        Ok((
+            Self {
+                backend,
+                fault_latched: false,
+            },
+            report,
+        ))
     }
 
-    pub fn is_read_only(&self) -> bool {
-        self.read_only
+    pub fn is_fault_latched(&self) -> bool {
+        self.fault_latched
     }
 
     #[cfg(test)]
@@ -691,20 +672,22 @@ impl<B: BlockBackend> GlStore<B> {
             return Err(StoreError::PayloadTooLarge);
         }
 
+        if self.fault_latched {
+            return Err(StoreError::FaultLatched);
+        }
+
         // Fresh stateless scan of all 170 slots directly from NVMe.
         let snap = scan_disk(&self.backend)?;
-        if !self.read_only {
-            if let Some(&(slot, flag, kind)) = snap.unknown_valid_slots.first() {
-                self.read_only = true;
-                return Err(StoreError::UnknownValidRecord { slot, flag, kind });
-            }
-            if !snap.corrupt_slots.is_empty() || !snap.duplicate_slots.is_empty() {
-                self.read_only = true;
-                return Err(StoreError::DirtyDiskState {
-                    corrupt: snap.corrupt_slots.len(),
-                    duplicates: snap.duplicate_slots.len(),
-                });
-            }
+        if let Some(&(slot, flag, kind)) = snap.unknown_valid_slots.first() {
+            self.fault_latched = true;
+            return Err(StoreError::UnknownValidRecord { slot, flag, kind });
+        }
+        if !snap.corrupt_slots.is_empty() || !snap.duplicate_slots.is_empty() {
+            self.fault_latched = true;
+            return Err(StoreError::DirtyDiskState {
+                corrupt: snap.corrupt_slots.len(),
+                duplicates: snap.duplicate_slots.len(),
+            });
         }
 
         let old_slot = snap.records.get(&key).map(|e| e.slot);
@@ -725,27 +708,12 @@ impl<B: BlockBackend> GlStore<B> {
 
         let new_off = (new_slot * GL_SLOT_SIZE) as u64;
 
-        // Read-only dry-run gate: placed immediately before any disk/state mutation.
-        // Exercises an O_DIRECT read of the exact target slot to prove extent mapping
-        // and sector reachability would succeed if --allow-writes were enabled.
-        if self.read_only {
-            let mut probe = vec![0u8; GL_SLOT_SIZE];
-            self.backend.read_exact_at(new_off, &mut probe)?;
-            return Err(StoreError::ReadOnlyPut {
-                old_slot,
-                new_slot,
-                new_gen,
-                crc32,
-                logical_off: new_off,
-            });
-        }
-
         // Step 1: Write complete 0x9000-byte new slot and flush durably.
         if let Err(err) = self.backend.write_all_and_flush(new_off, &slot_buf) {
             // Best-effort rollback of new_slot and latch fail-closed for the rest of this boot.
             let zeros = [0u8; GL_ERASE_BLOCK_SIZE];
             let _ = self.backend.write_all_and_flush(new_off, &zeros);
-            self.read_only = true;
+            self.fault_latched = true;
             return Err(StoreError::Io(err));
         }
 
@@ -754,7 +722,7 @@ impl<B: BlockBackend> GlStore<B> {
         if let Err(err) = self.backend.read_exact_at(new_off, &mut verify_buf) {
             let zeros = [0u8; GL_ERASE_BLOCK_SIZE];
             let _ = self.backend.write_all_and_flush(new_off, &zeros);
-            self.read_only = true;
+            self.fault_latched = true;
             return Err(StoreError::Io(err));
         }
         if verify_buf != slot_buf {
@@ -762,7 +730,7 @@ impl<B: BlockBackend> GlStore<B> {
             // and latch fail-closed because O_DIRECT read-back disagreed with flushed data.
             let zeros = [0u8; GL_ERASE_BLOCK_SIZE];
             let _ = self.backend.write_all_and_flush(new_off, &zeros);
-            self.read_only = true;
+            self.fault_latched = true;
             return Err(StoreError::VerifyMismatch { slot: new_slot });
         }
 
@@ -775,7 +743,7 @@ impl<B: BlockBackend> GlStore<B> {
             {
                 // new_slot is already durable & verified on disk (gen = new_gen).
                 // Latch fail-closed; next boot's repair keeps new_slot and wipes old_slot.
-                self.read_only = true;
+                self.fault_latched = true;
                 return Err(StoreError::Io(err));
             }
         }
@@ -784,40 +752,32 @@ impl<B: BlockBackend> GlStore<B> {
     }
 
     /// Durably erase `key` if present, scanning fresh from disk (completely stateless).
-    /// Deleting an absent key is a zero-write no-op even in read-only mode (spec §1.3).
+    /// Deleting an absent key is a zero-write no-op (spec §1.3).
     pub fn delete(&mut self, key: RecordKey) -> Result<Option<usize>, StoreError> {
         let snap = scan_disk(&self.backend)?;
         let Some(existing) = snap.records.get(&key) else {
             return Ok(None);
         };
-        if !self.read_only {
-            if let Some(&(slot, flag, kind)) = snap.unknown_valid_slots.first() {
-                self.read_only = true;
-                return Err(StoreError::UnknownValidRecord { slot, flag, kind });
-            }
-            if !snap.corrupt_slots.is_empty() || !snap.duplicate_slots.is_empty() {
-                self.read_only = true;
-                return Err(StoreError::DirtyDiskState {
-                    corrupt: snap.corrupt_slots.len(),
-                    duplicates: snap.duplicate_slots.len(),
-                });
-            }
+        if self.fault_latched {
+            return Err(StoreError::FaultLatched);
+        }
+        if let Some(&(slot, flag, kind)) = snap.unknown_valid_slots.first() {
+            self.fault_latched = true;
+            return Err(StoreError::UnknownValidRecord { slot, flag, kind });
+        }
+        if !snap.corrupt_slots.is_empty() || !snap.duplicate_slots.is_empty() {
+            self.fault_latched = true;
+            return Err(StoreError::DirtyDiskState {
+                corrupt: snap.corrupt_slots.len(),
+                duplicates: snap.duplicate_slots.len(),
+            });
         }
 
         let slot = existing.slot;
         let off = (slot * GL_SLOT_SIZE) as u64;
-        if self.read_only {
-            let mut probe = vec![0u8; GL_ERASE_BLOCK_SIZE];
-            self.backend.read_exact_at(off, &mut probe)?;
-            return Err(StoreError::ReadOnlyDelete {
-                slot,
-                logical_off: off,
-            });
-        }
-
         let zeros = [0u8; GL_ERASE_BLOCK_SIZE];
         if let Err(err) = self.backend.write_all_and_flush(off, &zeros) {
-            self.read_only = true;
+            self.fault_latched = true;
             return Err(StoreError::Io(err));
         }
         Ok(Some(slot))
