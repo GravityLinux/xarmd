@@ -242,14 +242,14 @@ impl<B: BlockBackend> XarmDispatcher<B> {
                     uuid: ZERO_UUID,
                 };
                 match self.store.put(key, payload) {
-                    Ok((new_slot, old_slot, gen)) => (
+                    Ok((new_slot, old_slot, new_gen)) => (
                         Some(XarmReply {
                             msg: req.reply(STATUS_OK, 0, bank),
                             ool_in: Vec::new(),
                             post_ack_erase_slot: old_slot,
                         }),
                         format!(
-                            "WRITE_ROOT bank={bank} len={len} -> OK (slot {old_slot:?} -> {new_slot}, gen={gen})"
+                            "WRITE_ROOT bank={bank} len={len} -> OK (slot {old_slot:?} -> {new_slot}, gen={new_gen})"
                         ),
                     ),
                     Err(err) => {
@@ -348,14 +348,14 @@ impl<B: BlockBackend> XarmDispatcher<B> {
                 };
                 let key = RecordKey { kind, uuid };
                 match self.store.put(key, payload) {
-                    Ok((new_slot, old_slot, gen)) => (
+                    Ok((new_slot, old_slot, new_gen)) => (
                         Some(XarmReply {
                             msg: req.reply(STATUS_OK, 0, bank),
                             ool_in: Vec::new(),
                             post_ack_erase_slot: old_slot,
                         }),
                         format!(
-                            "WRITE_UUID bank={bank} {} payload={} B -> OK (slot {old_slot:?} -> {new_slot}, gen={gen})",
+                            "WRITE_UUID bank={bank} {} payload={} B -> OK (slot {old_slot:?} -> {new_slot}, gen={new_gen})",
                             format_hex(&uuid),
                             payload.len()
                         ),

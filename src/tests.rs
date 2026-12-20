@@ -49,7 +49,14 @@ impl MemBackend {
         }
     }
 
-    fn seed_slot(&mut self, slot: usize, kind: u8, uuid: [u8; 16], gen: u64, payload: &[u8]) {
+    fn seed_slot(
+        &mut self,
+        slot: usize,
+        kind: u8,
+        uuid: [u8; 16],
+        generation: u64,
+        payload: &[u8],
+    ) {
         let off = slot * GL_SLOT_SIZE;
         let s = &mut self.buf[off..off + GL_SLOT_SIZE];
         s.fill(0);
@@ -58,7 +65,7 @@ impl MemBackend {
         s[2..18].copy_from_slice(&uuid);
         s[18..22].copy_from_slice(&(payload.len() as u32).to_le_bytes());
         s[22..26].copy_from_slice(&crc32_iso_hdlc(payload).to_le_bytes());
-        s[26..34].copy_from_slice(&gen.to_le_bytes());
+        s[26..34].copy_from_slice(&generation.to_le_bytes());
         s[GL_HEADER_SIZE..GL_HEADER_SIZE + payload.len()].copy_from_slice(payload);
     }
 }

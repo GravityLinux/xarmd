@@ -2,9 +2,9 @@
 [package]
 name = "apple-xarmd"
 version = "0.1.0"
-edition = "2021"
+edition = "2024"
 license = "GPL-2.0-or-later"
-description = "Clean-room Apple SEP xarm / Gigalocker storage daemon for Linux"
+description = "Apple SEP xarm / Gigalocker storage daemon"
 
 [profile.release]
 opt-level = 2

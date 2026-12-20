@@ -70,7 +70,7 @@ impl AlignedBuf {
 pub fn lock_exclusive_nonblocking(file: &File) -> io::Result<()> {
     const LOCK_EX: i32 = 2;
     const LOCK_NB: i32 = 4;
-    extern "C" {
+    unsafe extern "C" {
         fn flock(fd: i32, operation: i32) -> i32;
     }
     let ret = unsafe { flock(file.as_raw_fd(), LOCK_EX | LOCK_NB) };
@@ -283,7 +283,7 @@ fn nvme_hard_flush(file: &File) -> io::Result<()> {
     const NVME_CMD_FLUSH: u8 = 0x00;
     const ENOTTY: i32 = 25;
 
-    extern "C" {
+    unsafe extern "C" {
         fn ioctl(fd: i32, request: std::ffi::c_ulong, ...) -> i32;
     }
 
